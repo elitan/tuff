@@ -5,6 +5,7 @@ import { query } from "./react";
 export const api = {
   trains: {
     board: query("trains.board"),
+    disruptions: query("trains.disruptions"),
     list: query("trains.list"),
     positions: query("trains.positions"),
     predictionStats: query("trains.predictionStats"),

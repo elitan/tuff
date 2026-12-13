@@ -4,6 +4,29 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
+/// Ongoing railway disruptions (Trafikverket's OperativeEvent), refreshed every 5 minutes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, sqlx::FromRow, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct DisruptionRow {
+    /// Trafikverket's event id, e.g. "O261213-036".
+    pub id: String,
+    /// The cause, e.g. "Spårväxel".
+    pub reason: String,
+    /// Public headline, when Trafikverket has written one.
+    pub header: Option<String>,
+    /// Public description, when Trafikverket has written one.
+    pub description: Option<String>,
+    /// Where: "Kil – Skåre", or a single place.
+    pub place: String,
+    pub started_at: chrono::DateTime<chrono::Utc>,
+    /// When traffic is expected to be back to normal, if Trafikverket has said.
+    pub ends_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub lat: f64,
+    pub lon: f64,
+    /// The affected railway, along the rails: [[[lat, lon], ...], ...].
+    pub lines: serde_json::Value,
+}
+
 /// Latest fix of every train from Trafikverket's live stream, snapped to the rails.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, sqlx::FromRow, TS)]
 #[serde(rename_all = "camelCase")]
@@ -101,4 +124,5 @@ pub struct Train {
     pub product: String,
     /// Information owner, e.g. "SJ", "Mälardalstrafik AB".
     pub owner: String,
+    pub delay_min: Option<i64>,
 }

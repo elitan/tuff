@@ -10,10 +10,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::db::{self, StoredFix};
-use super::railway::{Snap, snap_lat_lon, track_path};
+use super::railway::{Snap, rail_between, snap_lat_lon, track_path};
 use super::speeds::{Memory, Observed};
 use super::trafikverket::{RawFix, SseParser, fixes};
-use super::types::Fix;
+use super::types::{Disruption, Fix};
 use crate::AppState;
 
 /// How long one job follows the stream. Cron starts a new one every 5 minutes, so they
@@ -205,6 +205,80 @@ pub async fn refresh_trains(state: &AppState) -> anyhow::Result<()> {
     let list = state.trafikverket.trains(&names).await?;
     db::replace_trains(&state.db, &list).await?;
     tracing::info!(trains = list.len(), "trains refreshed");
+    Ok(())
+}
+
+/// Reload the ongoing disruptions (every 5 minutes).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RefreshDisruptions;
+
+impl Job for RefreshDisruptions {
+    const KIND: &'static str = "trains.refresh_disruptions";
+    const MAX_ATTEMPTS: i32 = 2;
+}
+
+pub async fn refresh_disruptions_job(
+    state: AppState,
+    _job: RefreshDisruptions,
+) -> anyhow::Result<()> {
+    refresh_disruptions(&state).await
+}
+
+/// A disruption is drawn along the rails of at most this many stretches (a storm warning
+/// can name half the network).
+const MAX_STRETCHES: usize = 30;
+
+pub async fn refresh_disruptions(state: &AppState) -> anyhow::Result<()> {
+    if db::refreshed_at(&state.db, "stations").await?.is_none() {
+        refresh_stations(state).await?;
+    }
+    let raw = state.trafikverket.disruptions().await?;
+    let places = db::station_points(&state.db).await?;
+    // routing along the rails is CPU work
+    let list = northstack::cpu::spawn(move || {
+        raw.into_iter()
+            .map(|r| {
+                let name = |sig: &str| places.get(sig).map_or(sig, |p| p.0.as_str()).to_string();
+                let point = |sig: &str| places.get(sig).map(|p| [p.1, p.2]);
+                let place = match r.sections.as_slice() {
+                    [] => String::new(),
+                    [(from, Some(to))] => format!("{} – {}", name(from), name(to)),
+                    [(from, None)] => name(from),
+                    [(from, _), rest @ ..] => {
+                        format!("{} m.fl. ({} platser)", name(from), rest.len() + 1)
+                    }
+                };
+                let lines = r
+                    .sections
+                    .iter()
+                    .take(MAX_STRETCHES)
+                    .filter_map(|(from, to)| {
+                        let (a, b) = (point(from)?, point(to.as_deref()?)?);
+                        Some(rail_between(a, b).unwrap_or_else(|| vec![a, b]))
+                    })
+                    .collect();
+                db::StoredDisruption {
+                    disruption: Disruption {
+                        id: r.id,
+                        reason: r.reason,
+                        header: r.header,
+                        description: r.description,
+                        place,
+                        started_at: r.start.to_rfc3339(),
+                        ends_at: r.end.map(|t| t.to_rfc3339()),
+                        lat: r.lat,
+                        lon: r.lon,
+                        lines,
+                    },
+                    started: r.start,
+                    ends: r.end,
+                }
+            })
+            .collect::<Vec<_>>()
+    })
+    .await?;
+    db::replace_disruptions(&state.db, &list).await?;
+    tracing::info!(disruptions = list.len(), "disruptions refreshed");
     Ok(())
 }
 

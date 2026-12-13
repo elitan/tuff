@@ -1,35 +1,39 @@
+// A station's departures and arrivals. Every row opens its train: followed on the map when it's
+// out on the tracks, or its route and timetable when it isn't yet.
 import { useEffect, useState } from "react";
 import { api, type Board, type BoardRow } from "northstack";
 import BrandBadge from "./BrandBadge";
+import { hhmm, km } from "../lib/format";
 
 const REFRESH_MS = 30_000;
-
-const hhmm = (iso: string) =>
-  new Date(iso).toLocaleTimeString("sv-SE", { hour: "2-digit", minute: "2-digit" });
 const minutesUntil = (iso: string) => Math.round((Date.parse(iso) - Date.now()) / 60_000);
 
 type Props = {
   sig: string;
-  liveTrains: Set<string>;            // trains currently on the map (clickable)
-  onFollow: (train: string) => void;
+  name?: string;                      // known from the map before the board has loaded
+  liveTrains: Set<string>;            // trains on the map right now
+  away?: number | null;               // metres from the user, when they've shared where they are
+  nearest?: boolean;                  // ...and this is the station closest to them
+  onTrain: (train: string) => void;
+  onShare: () => void;
   onClose: () => void;
 };
 
-export default function StationBoard({ sig, liveTrains, onFollow, onClose }: Props) {
+export default function StationBoard({ sig, name, liveTrains, away, nearest, onTrain, onShare, onClose }: Props) {
   const [board, setBoard] = useState<Board | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState(false);
   const [tab, setTab] = useState<"departures" | "arrivals">("departures");
   const [, setNow] = useState(0);     // re-render every 15 s for countdowns
 
   useEffect(() => {
     let alive = true;
     setBoard(null);
-    setError(null);
+    setError(false);
     // polled while open; an error shows inside the board, not over the whole map
     const load = () =>
       api.trains.board.call({ sig })
-        .then(d => { if (alive) { setBoard(d); setError(null); } })
-        .catch(e => alive && setError(String(e)));
+        .then(d => { if (alive) { setBoard(d); setError(false); } })
+        .catch(() => { if (alive) setError(true); });
     load();
     const t = setInterval(load, REFRESH_MS);
     const c = setInterval(() => setNow(n => n + 1), 15_000);
@@ -39,36 +43,40 @@ export default function StationBoard({ sig, liveTrains, onFollow, onClose }: Pro
   const rows = board?.[tab] ?? [];
 
   return (
-    <section className="board glass" aria-label="Stationstavla">
-      <header className="board-head">
-        <div className="board-title">
-          <div>
-            <div className="eyebrow">Station</div>
-            <h2>{board?.station.name ?? " "}</h2>
-          </div>
+    <>
+      <header className="card-head board-head" data-grab>
+        <div className="eyebrow">
+          <span>{nearest ? "Närmaste station" : "Station"}{away != null && <> · {km(away)} bort</>}</span>
           <button className="icon-btn" aria-label="Stäng" onClick={onClose}>
             <svg viewBox="0 0 14 14" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round"><path d="M3.5 3.5l7 7M10.5 3.5l-7 7" /></svg>
           </button>
         </div>
+        <h2 className="dest">{board?.station.name ?? name ?? sig}</h2>
         <div className="seg" role="tablist">
           <button role="tab" aria-selected={tab === "departures"} onClick={() => setTab("departures")}>Avgångar</button>
           <button role="tab" aria-selected={tab === "arrivals"} onClick={() => setTab("arrivals")}>Ankomster</button>
         </div>
       </header>
 
-      <ul className="board-rows">
-        {!board && !error && Array.from({ length: 6 }, (_, i) => <li key={i} className="brow skeleton" />)}
-        {error && <li className="empty">Kunde inte hämta tavlan</li>}
-        {board && !rows.length && <li className="empty">Inga {tab === "departures" ? "avgångar" : "ankomster"} de närmaste timmarna</li>}
-        {rows.map(r => (
-          <Row key={r.id} r={r} dep={tab === "departures"} live={liveTrains.has(r.train)} onFollow={onFollow} />
-        ))}
-      </ul>
-    </section>
+      <div className="card-body">
+        <ul className="board-rows">
+          {!board && !error && Array.from({ length: 6 }, (_, i) => <li key={i} className="brow skeleton" />)}
+          {error && !board && <li className="empty">Kunde inte hämta tavlan</li>}
+          {board && !rows.length && <li className="empty">Inga {tab === "departures" ? "avgångar" : "ankomster"} de närmaste timmarna</li>}
+          {rows.map(r => (
+            <BoardLine key={r.id} r={r} dep={tab === "departures"} live={liveTrains.has(r.train)} onTrain={onTrain} />
+          ))}
+        </ul>
+        <div className="actions">
+          <button onClick={onShare}>Dela station</button>
+        </div>
+        <p className="link mono">{location.host}/station/{sig}</p>
+      </div>
+    </>
   );
 }
 
-function Row({ r, dep, live, onFollow }: { r: BoardRow; dep: boolean; live: boolean; onFollow: (t: string) => void }) {
+function BoardLine({ r, dep, live, onTrain }: { r: BoardRow; dep: boolean; live: boolean; onTrain: (t: string) => void }) {
   const late = r.estimated && Date.parse(r.estimated) - Date.parse(r.time) >= 60_000;
   const done = !!r.actual;
   const expected = r.actual ?? r.estimated ?? r.time;
@@ -76,7 +84,7 @@ function Row({ r, dep, live, onFollow }: { r: BoardRow; dep: boolean; live: bool
 
   let status: string | null = null;
   if (r.canceled) status = "Inställt";
-  else if (done) status = `${dep ? "Avgick" : "Ankom"} ${hhmm(r.actual!)}`;
+  else if (done) status = `${dep ? "Avgick" : "Ankom"} ${hhmm(r.actual)}`;
   else if (mins <= 0) status = "Nu";
   else if (mins < 20) status = `om ${mins} min`;
 
@@ -84,13 +92,12 @@ function Row({ r, dep, live, onFollow }: { r: BoardRow; dep: boolean; live: bool
     <li>
       <button
         className={`brow${done ? " done" : ""}${r.canceled ? " canceled" : ""}${live ? " live" : ""}`}
-        disabled={!live}
-        onClick={() => onFollow(r.train)}
-        title={live ? "Följ tåget på kartan" : undefined}
+        onClick={() => onTrain(r.train)}
+        title={live ? "Följ tåget på kartan" : "Visa tågets rutt och tidtabell"}
       >
         <span className="btime mono">
           <b className={late || r.canceled ? "struck" : ""}>{hhmm(r.time)}</b>
-          {late && !r.canceled && <em>{hhmm(r.estimated!)}</em>}
+          {late && !r.canceled && <em>{hhmm(r.estimated)}</em>}
         </span>
         <span className="bmain">
           <b>{r.place}</b>
@@ -98,18 +105,17 @@ function Row({ r, dep, live, onFollow }: { r: BoardRow; dep: boolean; live: bool
           <small className="meta">
             <BrandBadge product={r.product} owner={r.owner} size="sm" />
             <span className="meta-text">
-              {live && <i className="livedot" />}
               {r.bus ? "Buss · " : ""}{r.product} {r.train}
               {status && <> · <span className={r.canceled ? "bad" : late ? "warn" : ""}>{status}</span></>}
             </span>
           </small>
           {r.notes.length > 0 && (
-            <span className="notes">{r.notes.map(n => <span key={n} className="note">{n}</span>)}</span>
+            <span className="notes">{r.notes.map((n, i) => <span key={`${n}-${i}`} className="note">{n}</span>)}</span>
           )}
         </span>
-        <span className="btrack">
-          <small>Spår</small>
-          <b className="mono">{r.track ?? "–"}</b>
+        <span className="bside">
+          <span className="btrack"><small>Spår</small><b className="mono">{r.track ?? "–"}</b></span>
+          <span className={`bgo${live ? " live" : ""}`}>{live && <i className="livedot" />}{live ? "Följ" : "Visa rutt"}</span>
         </span>
       </button>
     </li>

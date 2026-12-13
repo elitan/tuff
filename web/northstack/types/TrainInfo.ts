@@ -35,4 +35,9 @@ weightT?: number,
 /**
  * Maximum permitted speed (STH) in km/h.
  */
-maxSpeed?: number, };
+maxSpeed?: number, 
+/**
+ * Minutes behind the timetable at the latest report or forecast (0: on time).
+ * Left out when nothing has been reported yet, and for freight (timetable only).
+ */
+delayMin?: number, };

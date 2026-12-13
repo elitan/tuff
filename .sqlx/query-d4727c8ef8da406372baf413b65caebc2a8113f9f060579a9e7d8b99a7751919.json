@@ -1,0 +1,134 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT id, reason, header, description, place, started_at, ends_at, lat, lon, lines\n         FROM disruptions ORDER BY started_at DESC, id",
+  "describe": {
+    "columns": [
+      {
+        "name": "id",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "disruptions",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "reason",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "disruptions",
+            "name": "reason"
+          }
+        }
+      },
+      {
+        "name": "header",
+        "ordinal": 2,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "disruptions",
+            "name": "header"
+          }
+        }
+      },
+      {
+        "name": "description",
+        "ordinal": 3,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "disruptions",
+            "name": "description"
+          }
+        }
+      },
+      {
+        "name": "place",
+        "ordinal": 4,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "disruptions",
+            "name": "place"
+          }
+        }
+      },
+      {
+        "name": "started_at",
+        "ordinal": 5,
+        "type_info": "Datetime",
+        "origin": {
+          "Table": {
+            "table": "disruptions",
+            "name": "started_at"
+          }
+        }
+      },
+      {
+        "name": "ends_at",
+        "ordinal": 6,
+        "type_info": "Datetime",
+        "origin": {
+          "Table": {
+            "table": "disruptions",
+            "name": "ends_at"
+          }
+        }
+      },
+      {
+        "name": "lat",
+        "ordinal": 7,
+        "type_info": "Float",
+        "origin": {
+          "Table": {
+            "table": "disruptions",
+            "name": "lat"
+          }
+        }
+      },
+      {
+        "name": "lon",
+        "ordinal": 8,
+        "type_info": "Float",
+        "origin": {
+          "Table": {
+            "table": "disruptions",
+            "name": "lon"
+          }
+        }
+      },
+      {
+        "name": "lines",
+        "ordinal": 9,
+        "type_info": "Null",
+        "origin": {
+          "Table": {
+            "table": "disruptions",
+            "name": "lines"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      true,
+      false,
+      false,
+      true,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "d4727c8ef8da406372baf413b65caebc2a8113f9f060579a9e7d8b99a7751919"
+}

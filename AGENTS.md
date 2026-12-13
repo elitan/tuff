@@ -4,10 +4,11 @@ This repo is a northstack app: Rust (axum + sqlx/SQLite) on the server, React +
 TypeScript in the browser with Next.js-style folder routing (`web/app/`), typed
 RPC in between, shipped as one binary.
 
-This app is **Tuff** (see [README.md](README.md)): every train in Sweden, live on a Leaflet map
-(`web/app/`). The server (`server/src/features/`) follows Trafikverket's live position stream in a
-background job, snaps fixes to the rails, and keeps positions, trains and stations in SQLite; the
-browser polls `trains.positions`. `TRAFIKVERKET_API_KEY` in `.env` is a private key: never print,
+This app is **Tuff** (see [README.md](README.md)): every train in Sweden, live on a MapLibre map
+(`web/app/`; the map lives in the `(map)` layout, and what's selected is in the URL). The server
+(`server/src/features/`) follows Trafikverket's live position stream in a background job, snaps
+fixes to the rails, and keeps positions, trains, stations and disruptions in SQLite; the browser
+polls `trains.positions`. `TRAFIKVERKET_API_KEY` in `.env` is a private key: never print,
 log or commit it.
 
 **Read [docs/northstack.md](docs/northstack.md) from "The guide" onwards before your first change.**

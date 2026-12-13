@@ -12,5 +12,12 @@ export default defineConfig({
     baseURL: process.env.E2E_URL ?? "http://localhost:3100",
     trace: "retain-on-failure",
   },
-  projects: [{ name: "chromium", use: { browserName: "chromium" } }],
+  projects: [{
+    name: "chromium",
+    use: {
+      browserName: "chromium",
+      // The map is drawn with WebGL: let headless Chromium do it in software where there's no GPU (CI).
+      launchOptions: { args: ["--enable-unsafe-swiftshader", "--use-angle=swiftshader", "--ignore-gpu-blocklist"] },
+    },
+  }],
 });

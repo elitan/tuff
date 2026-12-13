@@ -2,6 +2,7 @@
 export type { Board } from "./types/Board";
 export type { BoardInput } from "./types/BoardInput";
 export type { BoardRow } from "./types/BoardRow";
+export type { Disruption } from "./types/Disruption";
 export type { ErrorCode } from "./types/ErrorCode";
 export type { Fix } from "./types/Fix";
 export type { MapStation } from "./types/MapStation";

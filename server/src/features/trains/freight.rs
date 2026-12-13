@@ -270,6 +270,7 @@ pub fn infos(
                 length_m: t.len,
                 weight_t: t.wt,
                 max_speed: t.sth,
+                delay_min: None,
             })
         })
         .collect()

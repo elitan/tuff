@@ -22,6 +22,7 @@ pub fn rpc() -> Rpc<AppState> {
         .query("trains.stations", procedures::stations)
         .query("trains.board", procedures::board)
         .query("trains.route", procedures::route)
+        .query("trains.disruptions", procedures::disruptions)
         .query("trains.predictionStats", procedures::prediction_stats)
 }
 
@@ -30,6 +31,7 @@ pub fn jobs() -> Jobs<AppState> {
         .register(jobs::follow_positions)
         .register(jobs::refresh_trains_job)
         .register(jobs::refresh_stations_job)
+        .register(jobs::refresh_disruptions_job)
 }
 
 pub fn cron() -> Cron {
@@ -39,6 +41,9 @@ pub fn cron() -> Cron {
         })
         .add("trains.refresh_trains", "20 */5 * * * *", |_| {
             jobs::RefreshTrains
+        })
+        .add("trains.refresh_disruptions", "40 */5 * * * *", |_| {
+            jobs::RefreshDisruptions
         })
         .add("trains.refresh_stations", "0 30 3 * * *", |_| {
             jobs::RefreshStations

@@ -7,7 +7,7 @@ use northstack::{Ctx, EnqueueOptions, ErrorCode, Job, RpcError, RpcResult};
 
 use super::db;
 use super::freight;
-use super::jobs::{self, FollowPositions, RefreshStations, RefreshTrains};
+use super::jobs::{self, FollowPositions, RefreshDisruptions, RefreshStations, RefreshTrains};
 use super::railway::rail_between;
 use super::types::*;
 use crate::AppState;
@@ -157,6 +157,25 @@ pub async fn list(ctx: Ctx<AppState>, _input: ()) -> RpcResult<Vec<TrainInfo>> {
         list.extend(freight::infos(&names, &skip, Utc::now()));
     }
     Ok(list)
+}
+
+/// Railway disruptions going on now, for the map. Loaded on first use, then refreshed every
+/// 5 minutes in the background. If Trafikverket can't be reached the map just has none.
+pub async fn disruptions(ctx: Ctx<AppState>, _input: ()) -> RpcResult<Vec<Disruption>> {
+    let state = &ctx.state;
+    match db::refreshed_at(&state.db, "disruptions").await? {
+        None => {
+            if let Err(e) = jobs::refresh_disruptions(state).await {
+                tracing::warn!(error = %format!("{e:#}"), "disruptions not loaded");
+            }
+        }
+        Some(at) if older_than(at, 5 * 60) => {
+            let slot = Utc::now().timestamp() / 300;
+            enqueue_once(state, &RefreshDisruptions, format!("disruptions:{slot}")).await?;
+        }
+        Some(_) => {}
+    }
+    Ok(db::disruptions(&state.db).await?)
 }
 
 /// Passenger stations, for the map.

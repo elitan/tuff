@@ -1,527 +1,723 @@
+// The whole app: the map with every train on it, and the panels around it. What's selected (a
+// train, a station) and how the list is filtered and sorted live in the URL, so every view is a
+// link: /tag/538, /station/Cst, ?visa=gods&sort=sena.
 import { useEffect, useMemo, useRef, useState } from "react";
-import L from "leaflet";
-import { api, type Fix, type MapStation, type RouteStop, type TrainInfo, type TrainRoute } from "northstack";
-import { Track } from "../lib/motion";
-import StationBoard from "./StationBoard";
-import BrandBadge from "./BrandBadge";
+import { LngLatBounds, Map as GlMap, Marker, Popup, setWorkerUrl, type GeoJSONSource, type PaddingOptions } from "maplibre-gl";
+import workerUrl from "maplibre-gl/dist/maplibre-gl-worker.mjs?url";
+import type { Feature, FeatureCollection } from "geojson";
+import {
+  api, navigate, useSearchParams,
+  type Disruption, type Fix, type MapStation, type RouteStop, type TrainInfo, type TrainRoute,
+} from "northstack";
 import { badgeBg, brandOf, logoUrl, textOn, type Brand } from "../lib/brands";
+import { expected, hhmm, km, late, LATE_MIN, lateClass, stopTime, VERY_LATE_MIN } from "../lib/format";
+import { ATTRIBUTION, mapStyle } from "../lib/mapStyle";
+import { metres, Track, type LatLon } from "../lib/motion";
+import type { Row, Sort, Traffic } from "../lib/rows";
+import { isDark, nextTheme, onTheme, setTheme, useTheme, type Theme } from "../lib/theme";
+import { trainEl, type TrainEl } from "../lib/trainIcon";
+import BrandBadge from "./BrandBadge";
+import Chips from "./Chips";
+import Sheet, { isPhone, sheetHeights, useViewport, type Snap } from "./Sheet";
+import StationBoard from "./StationBoard";
+import TrainCard from "./TrainCard";
 
-type Position = Fix;
-type Station = MapStation;
+setWorkerUrl(workerUrl);   // MapLibre's tile worker is a file of its own; Vite gives us its URL
 
 const MAX_AGE_MS = 10 * 60_000;   // drop silent passenger trains after this long
 const FREIGHT_MAX_AGE_MS = 60_000;// drop scheduled freight trains shortly after their run ends
 const STALE_MS = 2 * 60_000;      // fade trains silent for this long
 const TURN_MS = 350;              // how quickly a train turns to a new heading
-const FOLLOW_ZOOM = 11;
-const STATION_ZOOM = 12;          // zoom used when opening a station
-const LABEL_ZOOM = 11;            // show train numbers from this zoom
-const SHOW_STATIONS_ZOOM = 8;     // station dots from this zoom
-const STATION_LABEL_ZOOM = 12;    // station names from this zoom
-const FAR_ZOOM = 9;               // below this: smaller trains, fewer position updates
+const FOLLOW_ZOOM = 10;           // zoom in to at least this when a train is selected
+const STATION_ZOOM = 11;          // ...and when a station is
+const DRIVER_ZOOM = 13.6;         // the driver's view: close, tilted, heading up
+const DRIVER_PITCH = 62;
+const LABEL_ZOOM = 10;            // show train numbers from this zoom
+const FAR_ZOOM = 8;               // below this: smaller trains, fewer position updates
 const LIST_LIMIT = 200;           // rows rendered in the train list (search narrows it)
 const POLL_MS = 2_000;            // how often to ask the server for new positions
+const INFO_REFRESH_MS = 2 * 60_000; // refresh which trains run, and how late (the server reloads them every 5 min)
+const ROUTE_REFRESH_MS = 60_000;  // refresh the selected train's timetable (delays)
+const DISRUPTIONS_REFRESH_MS = 2 * 60_000;
+const SWEDEN: [[number, number], [number, number]] = [[10.6, 55.2], [24.3, 69.1]];
+const PANEL_W = 340, CARD_W = 384; // the side panel and the detail card on wide screens (styles.css)
 
-// Standard OSM tiles, toned down to a quiet monochrome basemap in CSS (.leaflet-tile-pane)
-const TILES = "https://tile.openstreetmap.org/{z}/{x}/{y}.png";
-const ATTRIBUTION =
-  '© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> · Trafikverket';
-
-type TrainState = {
-  marker: L.Marker;
-  // the marker's elements, looked up once (not per frame)
-  el: HTMLElement;
-  tm: HTMLElement;
-  logoEl: HTMLElement;
-  speedEl: HTMLElement;
-  svg: SVGSVGElement;
-  dirEl: SVGElement;
-  nodirEl: SVGElement;
-  known: boolean | null;    // whether the heading is drawn (null: not set yet)
-  drawn: string;            // last position written to the DOM, to skip unchanged trains
-  track: Track;         // buffered GPS fixes along the rails, played back smoothly
-  angle: number;        // drawn heading (degrees, cumulative so turns take the short way)
-  target: number | null;// heading we're turning towards (null = unknown → show a dot)
-  p: Position;
+type TrainState = TrainEl & {
+  track: Track;           // buffered GPS fixes along the rails, played back smoothly
+  angle: number;          // drawn heading (degrees, cumulative so turns take the short way)
+  target: number | null;  // heading we're turning towards (null = unknown → show a dot)
+  p: Fix;
+  at: LatLon;             // where it's drawn now
+  // what was last written to the DOM, to skip unchanged trains
+  x: number; y: number; r: number; known: boolean | null; shown: boolean | null;
+  on: boolean;            // inside the view
+  off: boolean;           // filtered away
+  brandKey: string; tail: number;
+  delay: number | null | undefined;   // minutes late (null: unknown, undefined: not drawn yet)
 };
 
-type TrafficFilter = "all" | "passenger" | "freight";
+type Filter = { traffic: Traffic; brand: string | null; lateOnly: boolean };
+type Features = FeatureCollection;
+const fc = (features: Feature[]): Features => ({ type: "FeatureCollection", features });
+const lngLat = (p: LatLon): [number, number] => [p[1], p[0]];
+const lineOf = (pts: LatLon[], properties: Record<string, string>): Feature =>
+  ({ type: "Feature", properties, geometry: { type: "LineString", coordinates: pts.map(lngLat) } });
+const pointOf = (lat: number, lon: number, properties: Record<string, string>): Feature =>
+  ({ type: "Feature", properties, geometry: { type: "Point", coordinates: [lon, lat] } });
 
-type Row = {
-  n: string; from: string; to: string; product: string; brand: Brand;
-  speed: number | null; age: number; freight: boolean;
-  loco?: string; lengthM?: number; weightT?: number; maxSpeed?: number;
+/** Go to a path, keeping the filters and sorting that are in the URL. */
+const go = (path: string) => navigate(path + location.search);
+const setParams = (changes: Record<string, string | null>) => {
+  const p = new URLSearchParams(location.search);
+  for (const [k, v] of Object.entries(changes)) if (v) p.set(k, v); else p.delete(k);
+  const s = p.toString();
+  navigate(location.pathname + (s ? `?${s}` : ""), { replace: true });
 };
 
-// Top-down train: passenger trains have a rounded nose and coach; freight trains have a boxy
-// locomotive and two coupled cargo wagons. Pointing up (north), rotated to heading.
-// The train number is part of the marker (not a Leaflet tooltip), so it moves with the
-// marker's transform: a tooltip is repositioned on every move, reading its size each time.
-const icon = (n: string, freight: boolean) => L.divIcon({
-  className: "", iconSize: [44, 44], iconAnchor: [22, 22],
-  html: freight
-    ? `<div class="tm freight"><span class="halo"></span><span class="tlabel"><span class="tlogo"></span><b class="tnum">${n.replace(/[^\w-]/g, "")}</b><i></i></span><svg viewBox="0 0 44 44">
-        <g class="dir">
-          <rect class="body" x="16.5" y="3" width="11" height="12.5" rx="2"/>
-          <rect class="glass" x="18.3" y="4.8" width="7.4" height="2.6" rx="0.8"/>
-          <rect class="body" x="16.5" y="17.2" width="11" height="11" rx="1.2"/>
-          <path class="roof" d="M18.5 20.5 H25.5 M18.5 24.5 H25.5"/>
-          <rect class="body" x="16.5" y="29.9" width="11" height="11" rx="1.2"/>
-          <path class="roof" d="M18.5 33.2 H25.5 M18.5 37.2 H25.5"/>
-        </g>
-        <rect class="body nodir" x="16" y="16" width="12" height="12" rx="2.5"/></svg></div>`
-    : `<div class="tm"><span class="halo"></span><span class="tlabel"><span class="tlogo"></span><b class="tnum">${n.replace(/[^\w-]/g, "")}</b><i></i></span><svg viewBox="0 0 44 44">
-        <g class="dir">
-          <path class="body" d="M16.5 21 V9.5 C16.5 5 19 2.5 22 2.5 C25 2.5 27.5 5 27.5 9.5 V21 Q27.5 22.5 26 22.5 H18 Q16.5 22.5 16.5 21 Z"/>
-          <path class="glass" d="M18.6 8.6 C19.2 6 20.4 4.9 22 4.9 C23.6 4.9 24.8 6 25.4 8.6 Z"/>
-          <rect class="body" x="16.5" y="24" width="11" height="17.5" rx="1.6"/>
-          <path class="roof" d="M22 11.5 V20.5 M22 26 V39.5"/>
-        </g>
-        <circle class="body nodir" cx="22" cy="22" r="6.5"/></svg></div>`,
-});
-
-const freightSpecs = (r: Row) => [
-  r.loco,
-  r.lengthM ? `${r.lengthM} m` : null,
-  r.weightT ? `${r.weightT.toLocaleString("sv-SE")} ton` : null,
-  r.maxSpeed ? `max ${r.maxSpeed} km/h` : null,
-].filter(Boolean).join(" · ");
-
-const ROUTE_REFRESH_MS = 60_000;  // refresh the followed train's timetable (delays)
-const hhmm = (iso?: string | null) => (iso ? iso.slice(11, 16) : "");
-/** Minutes late at a stop (estimated or actual vs timetable), if any. */
-const lateMin = (s: RouteStop) => {
-  const t = s.departure ?? s.arrival;
-  const real = t?.actual ?? t?.estimated;
-  if (!t || !real) return 0;
-  return Math.round((Date.parse(real) - Date.parse(t.time)) / 60_000);
+const THEME: Record<Theme, { name: string; toast: string }> = {
+  system: { name: "följer systemet", toast: "Temat följer systemet" },
+  light: { name: "ljust", toast: "Ljust tema" },
+  dark: { name: "mörkt", toast: "Mörkt tema" },
 };
-/** The stop's time as shown: when it really happened or is expected, else the timetable. */
-const stopTime = (s: RouteStop) => {
-  const t = s.departure ?? s.arrival;
-  return hhmm(t?.actual ?? t?.estimated ?? t?.time);
+
+const NOOP_CTL = {
+  select: (_n: string | null) => {}, recenter: () => {}, station: (_sig: string | null) => {},
+  applyFilter: () => {}, zoom: (_d: number) => {}, fitAll: () => {}, fitRoute: () => {},
+  driver: (_on: boolean) => {}, north: () => {}, locate: (_at: LatLon) => {},
+  insets: () => {}, showDisruptions: () => {},
 };
-const escapeHtml = (x: string) => x.replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]!);
 
-const ageText = (s: number) => (s < 60 ? `${s} s` : `${Math.floor(s / 60)} min`);
-
-const css = (name: string) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
-
-export default function TrainMap() {
+export default function TrainMap({ train, station }: { train?: string; station?: string }) {
   const mapEl = useRef<HTMLDivElement>(null);
+  const searchEl = useRef<HTMLInputElement>(null);
   const followedRef = useRef<string | null>(null);   // the selected train
-  const centerRef = useRef(false);                     // keep the selected train in the middle
-  const brandRef = useRef<string | null>(null);        // brand key filter
-  const trafficRef = useRef<TrafficFilter>("all");     // passenger / freight filter (both on by default)
-  const ctl = useRef({   // map actions, for the React UI below
-    follow: (_n: string) => {}, unfollow: () => {}, zoom: (_d: number) => {}, fitAll: () => {},
-    fitRoute: () => {},
-    openStation: (_sig: string) => {}, closeStation: () => {}, applyFilter: () => {},
-  });
+  const centerRef = useRef(false);                   // keep the selected train in the middle
+  const driverRef = useRef(false);                   // ...seen from the driver's seat
+  const filterRef = useRef<Filter>({ traffic: "all", brand: null, lateOnly: false });
+  const insetsRef = useRef<PaddingOptions>({ top: 0, bottom: 0, left: 0, right: 0 });
+  const ctl = useRef(NOOP_CTL);                      // map actions, for the React UI below
+  const act = useRef({ train: (_n: string) => {}, station: (_sig: string) => {} });   // ...and the other way
+
   const [live, setLive] = useState(false);
+  const [broken, setBroken] = useState(false);
   const [rows, setRows] = useState<Row[]>([]);
-  const [stations, setStations] = useState<Station[]>([]);
-  const [followed, setFollowed] = useState<string | null>(null);
-  const [centered, setCentered] = useState(false);
-  // Esc closes the selected train
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && followedRef.current) ctl.current.unfollow();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, []);
+  const [stations, setStations] = useState<MapStation[]>([]);
+  const [info, setInfo] = useState<Record<string, TrainInfo>>({});
   const [route, setRoute] = useState<TrainRoute | null>(null);
-  const [board, setBoard] = useState<string | null>(null);
-  const [brandKey, setBrandKey] = useState<string | null>(null);
-  const [traffic, setTraffic] = useState<TrafficFilter>("all");
-  const [listOpen, setListOpen] = useState(false);
+  const [routeFailed, setRouteFailed] = useState(false);
+  const [left, setLeft] = useState<{ m: number; total: number } | null>(null);
+  const [centered, setCentered] = useState(false);
+  const [driver, setDriver] = useState(false);
+  const [tilted, setTilted] = useState(false);
+  const [centre, setCentre] = useState<LatLon>([62.5, 16]);
+  const [me, setMe] = useState<LatLon | null>(null);
+  const [disruptions, setDisruptions] = useState(0);
   const [q, setQ] = useState("");
+  const [active, setActive] = useState(0);
+  const [listSnap, setListSnap] = useState<Snap>("peek");
+  const [cardSnap, setCardSnap] = useState<Snap>("half");
+  const [toast, setToast] = useState<string | null>(null);
+  const theme = useTheme();
+
+  // filters and sorting, from the URL
+  const sp = useSearchParams();
+  const traffic: Traffic = sp.get("visa") === "gods" ? "freight" : sp.get("visa") === "person" ? "passenger" : "all";
+  const brandKey = sp.get("bolag");
+  const sort: Sort = sp.get("sort") === "snabbast" ? "fast" : sp.get("sort") === "sena" ? "late" : "near";
+  const lateOnly = sp.get("sena") === "1";
 
   useEffect(() => {
-    const map = L.map(mapEl.current!, { zoomControl: false, attributionControl: false })
-      .setView([62.5, 16], 5);
-    L.control.attribution({ prefix: false, position: "bottomleft" }).addAttribution(ATTRIBUTION).addTo(map);
-    L.tileLayer(TILES, { maxZoom: 19 }).addTo(map);
+    // a fresh map starts with nothing selected (React mounts twice in development)
+    followedRef.current = null;
+    centerRef.current = false;
+    driverRef.current = false;
+    let dark = isDark();
+    let map: GlMap;
+    try {
+      map = new GlMap({
+        container: mapEl.current!, style: mapStyle(dark),
+        bounds: SWEDEN, minZoom: 3, maxZoom: 17.5, maxPitch: 70,
+        maxBounds: [[-14, 47], [50, 74]], attributionControl: false,
+      });
+    } catch (e) {
+      console.error("map:", e);   // no WebGL
+      setBroken(true);
+      return;
+    }
+    map.on("error", e => console.warn("map:", e.error?.message ?? e));
+    map.setPadding(insetsRef.current);
+    map.fitBounds(SWEDEN, { padding: 24, animate: false });
 
+    // ----- Tuff's own layers: their data survives a style switch (light ↔ dark) -----
+    const data: Record<string, Features> = {};
+    const source = (id: string) => { try { return map.getSource<GeoJSONSource>(id); } catch { return undefined; } };
+    const put = (id: string, d: Features) => { data[id] = d; source(id)?.setData(d); };
+    const dimStations = () => {
+      const o = followedRef.current ? 0.35 : 1;
+      try {
+        map.setPaintProperty("stations", "circle-opacity", o);
+        map.setPaintProperty("stations", "circle-stroke-opacity", o);
+        map.setPaintProperty("station-name", "text-opacity", o);
+      } catch { /* the style isn't loaded yet: style.load does it */ }
+    };
+    map.on("style.load", () => {
+      for (const id in data) source(id)?.setData(data[id]);
+      dimStations();
+    });
+    const offTheme = onTheme(() => {
+      if (isDark() === dark) return;   // system → the same look chosen by hand: nothing to redraw
+      dark = isDark();
+      map.setStyle(mapStyle(dark));
+      map.once("styledata", dimStations);
+    });
+
+    // ----- trains: DOM markers in one layer over the map, positioned by us every frame -----
+    const layer = document.createElement("div");
+    layer.className = "trains";
+    map.getCanvasContainer().appendChild(layer);
     const trains = new Map<string, TrainState>();
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     if (import.meta.env.DEV) (window as any).tuff = { trains, map };
     let info: Record<string, TrainInfo> = {};
-    let fitted = false, lastEvent = 0, flying = false, raf = 0;
+    let lastEvent = 0, raf = 0, stopped = false, polled = false;
+    let W = map.getContainer().clientWidth, H = map.getContainer().clientHeight;
+    map.on("resize", () => { W = map.getContainer().clientWidth; H = map.getContainer().clientHeight; });
+
+    // a click on a train selects it; a drag that happens to start on one pans the map
+    let downAt: [number, number] = [0, 0];
+    layer.addEventListener("pointerdown", e => { downAt = [e.clientX, e.clientY]; });
+    layer.addEventListener("click", e => {
+      const tw = (e.target as Element).closest<HTMLElement>(".tw");
+      if (!tw) return;
+      e.stopPropagation();
+      if (Math.hypot(e.clientX - downAt[0], e.clientY - downAt[1]) < 6) act.current.train(tw.dataset.n!);
+    });
 
     const loadInfo = () =>
       api.trains.list.call(null)
-        .then(list => { info = Object.fromEntries(list.map(t => [t.number, t])); })
-        .catch(console.error);
+        .then(list => {
+          if (stopped) return;
+          info = Object.fromEntries(list.map(t => [t.number, t]));
+          setInfo(info);
+          applyFilter();
+        })
+        .catch(e => console.warn("trains:", e));
 
+    // ----- drawing -----
+    const show = (t: TrainState) => {
+      const shown = t.on && !t.off;
+      if (t.shown !== shown) { t.shown = shown; t.el.style.display = shown ? "" : "none"; }
+    };
     // Ease the drawn heading towards the target heading (per frame, no CSS transition,
     // so rotation and movement stay in lockstep).
     const turn = (t: TrainState, dt: number) => {
       const known = t.target != null;
       if (t.known !== known) {
         t.known = known;
-        t.dirEl.style.display = known ? "" : "none";
-        t.nodirEl.style.display = known ? "none" : "";
+        t.dir.style.display = known ? "" : "none";
+        t.nodir.style.display = known ? "none" : "";
+        t.tm.classList.toggle("heading", known);
       }
       if (t.target == null) return;
       const delta = ((t.target - t.angle) % 360 + 540) % 360 - 180;
-      if (Math.abs(delta) < 0.05 && t.svg.style.transform) return;
-      t.angle += delta * Math.min(1, dt / TURN_MS);
-      t.svg.style.transform = `rotate(${t.angle.toFixed(2)}deg)`;
+      if (Math.abs(delta) > 0.05) t.angle += delta * Math.min(1, dt / TURN_MS);
+    };
+    // The part of the world on screen (with a margin), and the map's rotation: read once per pass.
+    let view = { s: -90, n: 90, w: -180, e: 180 }, bearing = 0;
+    const look = () => {
+      const b = map.getBounds();
+      const py = (b.getNorth() - b.getSouth()) * 0.12, px = (b.getEast() - b.getWest()) * 0.12;
+      view = { s: b.getSouth() - py, n: b.getNorth() + py, w: b.getWest() - px, e: b.getEast() + px };
+      bearing = map.getBearing();
+    };
+    const place = (t: TrainState) => {
+      const [lat, lon] = t.at;
+      let on = lat > view.s && lat < view.n && lon > view.w && lon < view.e;
+      if (on) {
+        const pt = map.project([lon, lat]);
+        on = pt.x > -60 && pt.x < W + 60 && pt.y > -60 && pt.y < H + 60;
+        if (on) {
+          const x = Math.round(pt.x * 10) / 10 - 22, y = Math.round(pt.y * 10) / 10 - 22;
+          if (x !== t.x || y !== t.y) { t.x = x; t.y = y; t.el.style.transform = `translate3d(${x}px,${y}px,0)`; }
+          const r = Math.round((t.angle - bearing) * 10) / 10;
+          if (r !== t.r) { t.r = r; t.rot.style.transform = `rotate(${r}deg)`; }
+        }
+      }
+      if (on !== t.on) { t.on = on; show(t); }
+    };
+    const placeAll = () => { look(); for (const t of trains.values()) place(t); };
+    // The map moved (a drag, a zoom, or us following a train): every train moves on screen.
+    map.on("move", placeAll);
+    const zoomUI = () => {
+      const z = map.getZoom();
+      layer.classList.toggle("labels", z >= LABEL_ZOOM);
+      layer.classList.toggle("far", z < FAR_ZOOM);
+    };
+    map.on("zoom", zoomUI);
+    zoomUI();
+
+    // ----- the part of the map the panels leave free -----
+    // The map's padding is what the panels cover, so "the middle" is the middle of what shows.
+    // Every camera move carries it; when only the panels change, the map eases over.
+    const pad = (): PaddingOptions => {
+      const p = insetsRef.current;
+      // from the driver's seat the train sits low on the screen, with the track ahead above it
+      return driverRef.current ? { ...p, top: (p.top ?? 0) + Math.round(H * 0.3) } : p;
+    };
+    const padded = () => {
+      const now = map.getPadding(), want = pad();
+      return (["top", "bottom", "left", "right"] as const).every(k => Math.abs((now[k] ?? 0) - (want[k] ?? 0)) < 1);
+    };
+    const syncPadding = () => {
+      if (padded()) return;
+      // a move under way carries the padding itself, or gets it when it's done
+      if (map.isMoving()) map.once("moveend", syncPadding);
+      else map.easeTo({ padding: pad(), duration: 300 });
+    };
+    /** Show all of `b`, north up, in the free part of the map. */
+    const fit = (b: LngLatBounds | typeof SWEDEN, o: { padding: number; maxZoom?: number }) => {
+      if (!padded()) map.setPadding(pad());   // fitBounds adds its padding to the map's
+      map.fitBounds(b, { ...o, bearing: 0, pitch: 0, duration: 1000 });
     };
 
-    // Leaflet rounds marker and pan positions to whole pixels, which makes slow
-    // movement step visibly. Position things ourselves with sub-pixel precision.
-    const exactLayerPoint = (ll: L.LatLngExpression) => map.project(ll).subtract(map.getPixelOrigin());
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const m = map as any; // _rawPanBy / _animatingZoom / _getMapPanePos are Leaflet internals
-    let lastMoveEnd = 0;
-    const cls = (t: TrainState | undefined, c: string, on: boolean) => t?.tm.classList.toggle(c, on);
-
-    // ----- operator & traffic filter -----
+    // ----- operator, delay and filter -----
     const brandFor = (n: string, freight?: boolean) =>
       brandOf(info[n]?.product ?? (freight ? "Godståg" : undefined), info[n]?.owner);
-    const matchesTraffic = (t: TrainState) =>
-      trafficRef.current === "all" || (trafficRef.current === "freight" ? t.p.freight : !t.p.freight);
-    // colour each train by company, attach its operator logo, and hide excluded ones
+    // colour each train by company, attach its logo and its delay, and hide excluded ones
     const styleTrain = (n: string, t: TrainState) => {
       const b = brandFor(n, t.p.freight);
-      if (t.tm.dataset.brand !== b.key) {
+      if (t.brandKey !== b.key) {
+        t.brandKey = b.key;
         t.tm.dataset.brand = b.key;
         t.tm.style.setProperty("--brand", b.color);
-        const src = logoUrl(b);
-        const bg = badgeBg(b);
-        const light = textOn(bg) === "#14110a";
-        t.logoEl.className = `tlogo${src ? " has-logo" : ""}${light ? " light-bg" : ""}`;
+        const src = logoUrl(b), bg = badgeBg(b);
+        t.logoEl.className = `tlogo${src ? " has-logo" : ""}${textOn(bg) === "#14110a" ? " light-bg" : ""}`;
         t.logoEl.style.background = bg;
         t.logoEl.style.color = textOn(bg);
-        t.logoEl.innerHTML = src ? `<img src="${src}" alt="" decoding="async" />` : escapeHtml(b.short);
+        t.logoEl.textContent = "";
+        if (src) {
+          const img = document.createElement("img");
+          img.src = src; img.alt = ""; img.decoding = "async";
+          t.logoEl.appendChild(img);
+        } else t.logoEl.textContent = b.short;
       }
-      const want = brandRef.current;
-      const visible = (matchesTraffic(t) && (!want || b.key === want)) || n === followedRef.current;
-      const display = visible ? "" : "none";
-      if (t.el.style.display !== display) t.el.style.display = display;
+      const delay = t.p.freight ? null : info[n]?.delayMin ?? null;
+      if (delay !== t.delay) {
+        t.delay = delay;
+        t.tm.classList.toggle("late", delay != null && delay >= LATE_MIN);
+        t.tm.classList.toggle("very", delay != null && delay >= VERY_LATE_MIN);
+        t.delayEl.textContent = delay != null && delay >= LATE_MIN ? `+${delay}` : "";
+      }
+      const f = filterRef.current, sel = followedRef.current;
+      t.off = n !== sel && !(
+        (f.traffic === "all" || (f.traffic === "freight") === t.p.freight)
+        && (!f.brand || b.key === f.brand)
+        && (!f.lateOnly || (delay ?? 0) >= LATE_MIN));
+      show(t);
       // with a train selected, the others step back so its route reads
-      t.el.classList.toggle("dim", followedRef.current != null && n !== followedRef.current);
+      t.el.classList.toggle("dim", sel != null && n !== sel);
     };
     const applyFilter = () => { for (const [n, t] of trains) styleTrain(n, t); };
 
     // ----- stations -----
-    const renderer = L.canvas({ padding: 0.5 });
-    const stationLayer = L.layerGroup();
-    const labelLayer = L.layerGroup().addTo(map);
-    const selectedRing = L.circleMarker([0, 0], {
-      renderer, radius: 10, weight: 2.5, fill: false, interactive: false,
-    });
-    let stationList: Station[] = [];
-    let routeStops: RouteStop[] = [];
-    const dotStyle = () => ({
-      color: css("--ink"), fillColor: css("--bg"), fillOpacity: 1, weight: 1.6,
-      radius: map.getZoom() >= STATION_LABEL_ZOOM ? 5 : map.getZoom() >= 10 ? 4 : 3,
-    });
-    const openStation = (sig: string) => {
-      const s = stationList.find(x => x.sig === sig);
-      if (!s) return;
-      unfollow();
-      setBoard(sig);
-      selectedRing.setLatLng([s.lat, s.lon]).setStyle({ color: css("--accent") }).addTo(map);
-      map.flyTo([s.lat, s.lon], Math.max(map.getZoom(), STATION_ZOOM), { duration: 1 });
+    let stationList: MapStation[] = [], stationSig: string | null = null;
+    const openStation = (sig: string | null) => {
+      stationSig = sig;
+      const s = sig ? stationList.find(x => x.sig === sig) : undefined;
+      put("picked", fc(s ? [pointOf(s.lat, s.lon, {})] : []));
+      if (sig) popup.remove();
+      if (s) {
+        map.flyTo({
+          center: [s.lon, s.lat], zoom: Math.max(map.getZoom(), STATION_ZOOM),
+          pitch: 0, bearing: 0, padding: pad(), duration: 1000,
+        });
+      }
     };
-    const closeStation = () => { setBoard(null); selectedRing.remove(); };
-    api.trains.stations.call(null).then((list: Station[]) => {
+    api.trains.stations.call(null).then(list => {
       if (stopped) return;
       stationList = list;
       setStations(list);
-      for (const s of list) {
-        L.circleMarker([s.lat, s.lon], { renderer, ...dotStyle() })
-          .bindTooltip(s.name, { direction: "top", offset: [0, -6], className: "stip" })
-          .on("click", () => openStation(s.sig))
-          .addTo(stationLayer);
-      }
-      updateZoomUI();
-    }).catch(console.error);
+      put("stations", fc(list.map(s => pointOf(s.lat, s.lon, { sig: s.sig, name: s.name }))));
+      if (stationSig) openStation(stationSig);
+    }).catch(e => console.warn("stations:", e));
 
-    // station name labels, only for stations in view when zoomed in
-    const updateStationLabels = () => {
-      labelLayer.clearLayers();
-      if (map.getZoom() < STATION_LABEL_ZOOM) return;
-      const b = map.getBounds();
-      const named = new Set(routeStops.filter(s => s.advertised).map(s => s.sig));
-      for (const s of stationList.filter(s => b.contains([s.lat, s.lon]) && !named.has(s.sig)).slice(0, 150)) {
-        L.marker([s.lat, s.lon], {
-          interactive: false, keyboard: false,
-          icon: L.divIcon({ className: "slabel", html: `<span>${s.name}</span>`, iconSize: [0, 0] }),
-        }).addTo(labelLayer);
-      }
+    // ----- disruptions -----
+    let disruptionList: Disruption[] = [];
+    const loadDisruptions = () =>
+      api.trains.disruptions.call(null).then(list => {
+        if (stopped) return;
+        disruptionList = list;
+        setDisruptions(list.length);
+        put("disruptions", fc(list.flatMap(d => [
+          ...d.lines.map(l => lineOf(l as LatLon[], { id: d.id })),
+          pointOf(d.lat, d.lon, { id: d.id, reason: d.reason }),
+        ])));
+      }).catch(e => console.warn("disruptions:", e));
+    loadDisruptions();
+    const disruptionTimer = setInterval(loadDisruptions, DISRUPTIONS_REFRESH_MS);
+    const popup = new Popup({ className: "dpop", closeButton: false, maxWidth: "300px", offset: 14 });
+    const showDisruption = (id: string) => {
+      const d = disruptionList.find(x => x.id === id);
+      if (!d) return;
+      const el = document.createElement("div");
+      const add = (tag: string, cls: string, text: string) => {
+        const n = document.createElement(tag);
+        n.className = cls; n.textContent = text;
+        el.appendChild(n);
+      };
+      add("small", "kind", "Störning");
+      add("b", "", d.reason);
+      add("span", "place", d.place);
+      if (d.header) add("p", "head", d.header);
+      if (d.description && d.description !== d.header) add("p", "", d.description.length > 280 ? `${d.description.slice(0, 280)}…` : d.description);
+      add("small", "", `Sedan ${hhmm(d.startedAt)}${d.endsAt ? ` · beräknas klart ${hhmm(d.endsAt)}` : ""}`);
+      popup.setLngLat([d.lon, d.lat]).setDOMContent(el).addTo(map);
+    };
+    const showDisruptions = () => {
+      if (!disruptionList.length) return;
+      const b = new LngLatBounds();
+      for (const d of disruptionList) b.extend([d.lon, d.lat]);
+      wantFly = false;
+      setCenter(false);
+      leaveDriver();
+      fit(b, { padding: 60, maxZoom: 9 });
     };
 
-    const updateZoomUI = () => {
-      const z = map.getZoom(), el = mapEl.current;
-      el?.classList.toggle("labels", z >= LABEL_ZOOM);
-      el?.classList.toggle("far", z < FAR_ZOOM);
-      if (z >= SHOW_STATIONS_ZOOM) stationLayer.addTo(map); else stationLayer.remove();
-      const style = dotStyle();
-      stationLayer.eachLayer(l => (l as L.CircleMarker).setStyle(style).setRadius(style.radius));
-      updateStationLabels();
-    };
-    map.on("zoomend", updateZoomUI);
-    map.on("moveend", () => { if (map.getZoom() >= STATION_LABEL_ZOOM) updateStationLabels(); });
-    updateZoomUI();
+    // ----- clicks and hover on the map's own layers -----
+    const CLICKABLE = ["disruption-point", "stations", "disruption-line"];
+    map.on("click", e => {
+      if ((e.originalEvent.target as Element | null)?.closest?.(".tw")) return;
+      const { x, y } = e.point;
+      let hits: ReturnType<GlMap["queryRenderedFeatures"]> = [];
+      try { hits = map.queryRenderedFeatures([[x - 7, y - 7], [x + 7, y + 7]], { layers: CLICKABLE }); } catch { return; }
+      const hit = CLICKABLE.map(id => hits.find(f => f.layer.id === id)).find(Boolean);
+      if (!hit) return;
+      if (hit.layer.id === "stations") act.current.station(String(hit.properties.sig));
+      else showDisruption(String(hit.properties.id));
+    });
+    const tip = new Popup({ className: "stip", closeButton: false, closeOnClick: false, offset: 10 });
+    map.on("mousemove", "stations", e => {
+      const f = e.features?.[0];
+      if (!f || f.geometry.type !== "Point") return;
+      map.getCanvas().style.cursor = "pointer";
+      tip.setLngLat(f.geometry.coordinates as [number, number]).setText(String(f.properties.name)).addTo(map);
+    });
+    map.on("mouseleave", "stations", () => { map.getCanvas().style.cursor = ""; tip.remove(); });
+    map.on("mouseenter", ["disruption-point", "disruption-line"], () => { map.getCanvas().style.cursor = "pointer"; });
+    map.on("mouseleave", ["disruption-point", "disruption-line"], () => { map.getCanvas().style.cursor = ""; });
 
-    // ----- the followed train's route: the railway it runs on, with its stops -----
-    map.createPane("route").style.zIndex = "450";        // above tiles, below trains
-    map.createPane("routeLabels").style.zIndex = "650";   // names above the trains
-    const routeRenderer = L.svg({ pane: "route" });
-    const routeLayer = L.layerGroup().addTo(map);
-    let routeFor: string | null = null, routeTimer = 0;
-    // The whole run is drawn: what's run already faint in the train's colour, what's left bright.
-    // The part still to run is split at the train every second.
-    let remaining: L.LatLngTuple[] = [];
-    let labels: { el: HTMLElement; prio: number }[] = [];
-    const line = (o: L.PolylineOptions) => L.polyline([], { pane: "route", renderer: routeRenderer, interactive: false, lineCap: "round", lineJoin: "round", ...o });
-    // Colours and widths come from CSS (styles.css), the options are the fallback.
-    const doneLine = line({ weight: 4, opacity: 0.55, className: "r-done" });
-    const behindLine = line({ weight: 4, opacity: 0.55, className: "r-behind" });
-    const aheadCasing = line({ weight: 8, opacity: 0.9, className: "r-casing" });
-    const aheadLine = line({ weight: 4.5, opacity: 1, className: "r-ahead" });
+    // ----- the selected train's route: the railway it runs on, with its stops -----
+    let routeFor: string | null = null, routeTimer = 0, wantFly = false;
+    let routeStops: RouteStop[] = [];
+    // The whole run is drawn: what's run already dashed, what's left solid. The part still to
+    // run is split at the train every second.
+    let doneLegs: LatLon[][] = [], remaining: LatLon[] = [], cum: number[] = [];
+    let totalM = 0, leftM = -1;
+    let labels: { el: HTMLElement; prio: number; marker: Marker }[] = [];
+    const pathLength = (pts: LatLon[]) => pts.reduce((s, p, i) => (i ? s + metres(pts[i - 1], p) : 0), 0);
     const splitRoute = () => {
-      const t = routeFor ? trains.get(routeFor) : undefined;
-      if (!t || remaining.length < 2) return;
-      const p = t.marker.getLatLng(), k = Math.cos((p.lat * Math.PI) / 180);
-      let best = Infinity, at = 0, cut: L.LatLngTuple = remaining[0];
-      for (let i = 1; i < remaining.length; i++) {
-        const [ay, ax] = remaining[i - 1], [by, bx] = remaining[i];
-        const vx = (bx - ax) * k, vy = by - ay, px = (p.lng - ax) * k, py = p.lat - ay;
-        const l2 = vx * vx + vy * vy, f = l2 > 0 ? Math.max(0, Math.min(1, (px * vx + py * vy) / l2)) : 0;
-        const d = (px - f * vx) ** 2 + (py - f * vy) ** 2;
-        if (d < best) { best = d; at = i; cut = [ay + f * (by - ay), ax + f * (bx - ax)]; }
+      if (!routeFor) return;
+      const t = trains.get(routeFor);
+      let behind: LatLon[] = [], ahead = remaining, left = cum[cum.length - 1] ?? 0;
+      if (t && remaining.length >= 2) {
+        const [plat, plon] = t.at, k = Math.cos((plat * Math.PI) / 180);
+        let best = Infinity, at = 1, cut: LatLon = remaining[0];
+        for (let i = 1; i < remaining.length; i++) {
+          const [ay, ax] = remaining[i - 1], [by, bx] = remaining[i];
+          const vx = (bx - ax) * k, vy = by - ay, px = (plon - ax) * k, py = plat - ay;
+          const l2 = vx * vx + vy * vy, f = l2 > 0 ? Math.max(0, Math.min(1, (px * vx + py * vy) / l2)) : 0;
+          const d = (px - f * vx) ** 2 + (py - f * vy) ** 2;
+          if (d < best) { best = d; at = i; cut = [ay + f * (by - ay), ax + f * (bx - ax)]; }
+        }
+        behind = [...remaining.slice(0, at), cut];
+        ahead = [cut, ...remaining.slice(at)];
+        left = Math.max(0, cum[cum.length - 1] - cum[at - 1] - metres(remaining[at - 1], cut));
       }
-      behindLine.setLatLngs([...remaining.slice(0, at), cut]);
-      const ahead = [cut, ...remaining.slice(at)];
-      aheadCasing.setLatLngs(ahead);
-      aheadLine.setLatLngs(ahead);
+      put("route", fc([
+        ...doneLegs.map(l => lineOf(l, { part: "done" })),
+        ...(behind.length > 1 ? [lineOf(behind, { part: "behind" })] : []),
+        ...(ahead.length > 1 ? [lineOf(ahead, { part: "ahead" })] : []),
+      ]));
+      const now = t ? Math.round(left / 100) * 100 : -1;
+      if (now !== leftM) { leftM = now; setLeft(t ? { m: now, total: totalM } : null); }
     };
     // Every stop is named at every zoom, as long as names don't overlap: the first and last
     // stop and the next one always win, then the stops still ahead, then the ones passed.
+    // A name that would cover the train's own card (the train is at that stop) goes below the stop.
     const declutter = () => {
+      const over = (r: DOMRect, t: DOMRect) => r.left < t.right + 4 && r.right + 4 > t.left && r.top < t.bottom && r.bottom > t.top;
+      const card = trains.get(followedRef.current ?? "")?.tm.querySelector(".tlabel")?.getBoundingClientRect();
       const taken: DOMRect[] = [];
-      for (const l of labels) l.el.style.visibility = "";
+      for (const l of labels) { l.el.style.visibility = ""; l.el.classList.remove("below"); }
       for (const l of [...labels].sort((a, b) => a.prio - b.prio)) {
-        const r = (l.el.firstElementChild as HTMLElement | null)?.getBoundingClientRect();
-        if (!r) continue;
-        const hit = l.prio > 1 && taken.some(t => r.left < t.right + 4 && r.right + 4 > t.left && r.top < t.bottom && r.bottom > t.top);
+        const span = l.el.firstElementChild as HTMLElement | null;
+        let r = span?.getBoundingClientRect();
+        if (!span || !r) continue;
+        if (card && card.width && over(r, card)) { l.el.classList.add("below"); r = span.getBoundingClientRect(); }
+        const hit = l.prio > 1000 && taken.some(t => over(r, t));
         if (hit) l.el.style.visibility = "hidden"; else taken.push(r);
       }
     };
-    map.on("zoomend", () => requestAnimationFrame(declutter));
+    const declutterSoon = () => requestAnimationFrame(declutter);
+    map.on("zoomend", declutterSoon);
+    const clearLabels = () => { for (const l of labels) l.marker.remove(); labels = []; };
     const drawRoute = (r: TrainRoute) => {
-      routeLayer.clearLayers();
-      labels = [];
+      clearLabels();
       routeStops = r.stops;
-      updateStationLabels();
-      const color = brandFor(r.number).color, ink = css("--ink");
-      const next = r.stops.findIndex(s => !s.passed);
-      const done: L.LatLngTuple[][] = [];
+      const last = r.stops.length - 1;
+      const named = (i: number) => r.stops[i].advertised || i === 0 || i === last;
+      const next = r.stops.findIndex((s, i) => !s.passed && !s.canceled && named(i));
+      doneLegs = [];
       remaining = [];
       r.legs.forEach((leg, i) => {
         // a leg is done once the train has passed its far end
-        if (r.stops[i + 1]?.passed) done.push(leg as L.LatLngTuple[]);
-        else remaining.push(...(remaining.length ? leg.slice(1) : leg) as L.LatLngTuple[]);
+        if (r.stops[i + 1]?.passed) doneLegs.push(leg as LatLon[]);
+        else remaining.push(...(remaining.length ? leg.slice(1) : leg) as LatLon[]);
       });
-      doneLine.setLatLngs(done).setStyle({ color }).addTo(routeLayer);
-      behindLine.setStyle({ color }).addTo(routeLayer);
-      aheadCasing.setStyle({ color: ink }).addTo(routeLayer);
-      aheadLine.setStyle({ color }).addTo(routeLayer);
+      cum = [0];
+      for (let i = 1; i < remaining.length; i++) cum.push(cum[i - 1] + metres(remaining[i - 1], remaining[i]));
+      totalM = doneLegs.reduce((s, l) => s + pathLength(l), 0) + (cum[cum.length - 1] ?? 0);
+      leftM = -1;
       splitRoute();
-      const last = r.stops.length - 1;
+      const stops: Feature[] = [];
       r.stops.forEach((s, i) => {
-        const end = i === 0 || i === last;
-        if (!s.advertised && !end) return;
-        const isNext = i === next;
-        L.circleMarker([s.lat, s.lon], {
-          pane: "route", renderer: routeRenderer, interactive: false,
-          className: `r-stop${end ? " r-end" : ""}${isNext ? " r-next" : ""}${s.passed ? " r-passed" : ""}`,
-          radius: end ? 6.5 : isNext ? 7 : 4.5, weight: 2.2,
-          color: ink, opacity: s.passed && !end ? 0.5 : 1,
-          fillColor: isNext ? color : end ? ink : css("--bg"), fillOpacity: 1,
-        }).addTo(routeLayer);
-        const late = lateMin(s);
-        const html = `<span class="${s.passed ? "passed" : ""}${isNext ? " next" : ""}${end ? " end" : ""}">`
-          + `<b>${escapeHtml(s.name)}</b> <em>${stopTime(s)}</em>`
-          + (late > 0 && !s.canceled ? ` <i>+${late}</i>` : "")
-          + (s.canceled ? ` <i>inställt</i>` : "") + `</span>`;
-        const mk = L.marker([s.lat, s.lon], {
-          pane: "routeLabels", interactive: false, keyboard: false,
-          icon: L.divIcon({ className: "rlabel", html, iconSize: [0, 0] }),
-        }).addTo(routeLayer);
+        if (!named(i)) return;
+        const end = i === 0 || i === last, isNext = i === next;
+        stops.push(pointOf(s.lat, s.lon, { kind: isNext ? "next" : end ? "end" : s.passed ? "passed" : "stop" }));
+        const el = document.createElement("div");
+        el.className = "rlabel";
+        const span = document.createElement("span");
+        span.className = `${s.passed ? "passed" : ""}${isNext ? " next" : ""}${end ? " end" : ""}`;
+        const part = (tag: string, text: string) => { const n = document.createElement(tag); n.textContent = text; span.appendChild(n); };
+        const t = stopTime(s), min = late(t);
+        part("b", s.name);
+        if (t) part("em", hhmm(expected(t)));
+        if (s.canceled) part("i", "inställt"); else if (min > 0) part("i", `+${min}`);
+        el.appendChild(span);
+        const marker = new Marker({ element: el, anchor: "top-left", subpixelPositioning: true })
+          .setLngLat([s.lon, s.lat]).addTo(map);
         const prio = end || isNext ? 0 : s.passed ? 3 : 2;
-        labels.push({ el: mk.getElement()!, prio: prio * 1000 + (s.passed ? last - i : i) });
+        labels.push({ el, marker, prio: prio * 1000 + (s.passed ? last - i : i) });
       });
-      requestAnimationFrame(declutter);
+      put("stops", fc(stops));
+      declutterSoon();
     };
-    const routeBounds = () => {
-      const pts = routeStops.map(s => [s.lat, s.lon] as L.LatLngTuple);
-      return pts.length ? L.latLngBounds(pts) : null;
+    const fitRoute = () => {
+      if (!routeStops.length) return;
+      const b = new LngLatBounds();
+      for (const s of routeStops) b.extend([s.lon, s.lat]);
+      wantFly = false;
+      setCenter(false);
+      leaveDriver();
+      fit(b, { padding: 56, maxZoom: 12 });
     };
     const loadRoute = (n: string) => {
       api.trains.route.call({ number: n }).then(r => {
-        if (stopped || routeFor !== n) return;   // followed another train meanwhile
+        if (stopped || routeFor !== n) return;   // another train was selected meanwhile
         drawRoute(r);
         setRoute(r);
-      }).catch(e => console.warn("route:", e));
+        setRouteFailed(false);
+        // a train that isn't out on the tracks: show its whole run instead
+        if (wantFly && polled && !trains.has(n)) fitRoute();
+      }).catch(e => {
+        console.warn("route:", e);
+        if (!stopped && routeFor === n) setRouteFailed(true);
+      });
+    };
+    const clearRoute = () => {
+      routeFor = null;
+      window.clearInterval(routeTimer);
+      clearLabels();
+      doneLegs = []; remaining = []; cum = []; routeStops = []; leftM = -1;
+      put("route", fc([]));
+      put("stops", fc([]));
+      setRoute(null);
+      setRouteFailed(false);
+      setLeft(null);
     };
     const showRoute = (n: string) => {
-      if (routeFor === n) return;
       clearRoute();
       routeFor = n;
       loadRoute(n);
       routeTimer = window.setInterval(() => loadRoute(n), ROUTE_REFRESH_MS);
     };
-    const clearRoute = () => {
-      routeFor = null;
-      window.clearInterval(routeTimer);
-      routeLayer.clearLayers();
-      remaining = [];
-      labels = [];
-      routeStops = [];
-      updateStationLabels();
-      setRoute(null);
-    };
-    const splitTimer = setInterval(splitRoute, 1000);
+    const splitTimer = setInterval(() => { splitRoute(); if (labels.length) declutter(); }, 1000);
 
-    // ----- follow mode -----
-    // Selecting a train keeps it selected (route, card) until it's closed; moving the map only
+    // ----- the selected train -----
+    // A selected train stays selected (route, card) until it's closed; moving the map only
     // stops keeping it in the middle. Selecting it again centres it again.
-    const setCenter = (on: boolean) => { centerRef.current = on; setCentered(on); };
-    const follow = (n: string) => {
-      const t = trains.get(n);
-      if (!t) return;
-      setCenter(true);
-      if (followedRef.current === n) {
-        map.flyTo(t.marker.getLatLng(), Math.max(map.getZoom(), FOLLOW_ZOOM), { duration: 1.2 });
-        return;
-      }
-      cls(trains.get(followedRef.current ?? ""), "followed", false);
-      followedRef.current = n;
-      setFollowed(n);
-      cls(t, "followed", true);
-      t.marker.setZIndexOffset(1000);
-      applyFilter();
-      showRoute(n);
-      map.flyTo(t.marker.getLatLng(), Math.max(map.getZoom(), FOLLOW_ZOOM), { duration: 1.2 });
+    const setCenter = (on: boolean) => {
+      if (centerRef.current === on) return;
+      centerRef.current = on;
+      setCentered(on);
+      // while it's kept in the middle, zooming keeps it there too
+      for (const h of [map.scrollZoom, map.touchZoomRotate]) { h.disable(); h.enable(on ? { around: "center" } : undefined); }
     };
-    const unfollow = () => {
+    const leaveDriver = () => {
+      if (!driverRef.current) return false;
+      driverRef.current = false;
+      setDriver(false);
+      return true;
+    };
+    const setDriverView = (on: boolean) => {
       const t = trains.get(followedRef.current ?? "");
-      cls(t, "followed", false);
-      t?.marker.setZIndexOffset(0);
-      followedRef.current = null;
-      setFollowed(null);
-      setCenter(false);
+      if (on && t) {
+        driverRef.current = true;
+        setDriver(true);
+        setCenter(true);
+        map.easeTo({
+          center: lngLat(t.at), zoom: Math.max(map.getZoom(), DRIVER_ZOOM), pitch: DRIVER_PITCH,
+          bearing: t.target ?? map.getBearing(), padding: pad(), duration: 1400,
+        });
+      } else if (leaveDriver()) {
+        map.easeTo({ pitch: 0, bearing: 0, padding: pad(), duration: 900 });
+      }
+    };
+    const focus = (t: TrainState, level = false) => {
+      wantFly = false;
+      setCenter(true);
+      map.flyTo({
+        center: lngLat(t.at), zoom: Math.max(map.getZoom(), FOLLOW_ZOOM), padding: pad(), duration: 1200,
+        ...(level ? { pitch: 0, bearing: 0 } : {}),
+      });
+    };
+    const mark = (t: TrainState | undefined, on: boolean) => {
+      t?.tm.classList.toggle("followed", on);
+      t?.el.classList.toggle("top", on);
+    };
+    const select = (n: string | null) => {
+      if (followedRef.current === n) return;
+      mark(trains.get(followedRef.current ?? ""), false);
+      followedRef.current = n;
+      layer.classList.toggle("sel", n != null);
+      // another train (or none): back from the driver's seat to north up
+      const level = leaveDriver();
       applyFilter();
-      clearRoute();
+      dimStations();
+      const t = n ? trains.get(n) : undefined;
+      if (n) popup.remove();
+      if (level && !t) map.easeTo({ pitch: 0, bearing: 0, padding: pad(), duration: 600 });
+      if (!n) { setCenter(false); wantFly = false; clearRoute(); return; }
+      showRoute(n);
+      mark(t, true);
+      if (t) focus(t, level); else { setCenter(false); wantFly = true; }
     };
     const fitAll = () => {
-      unfollow();
-      const shown = [...trains.entries()]
-        .filter(([n, t]) => matchesTraffic(t) && (!brandRef.current || brandFor(n, t.p.freight).key === brandRef.current))
-        .map(([, t]) => t.marker);
-      if (shown.length) map.flyToBounds(L.featureGroup(shown).getBounds().pad(0.12), { duration: 1 });
-    };
-    const fitRoute = () => {
-      const b = routeBounds();
-      if (!b) return;
+      const b = new LngLatBounds();
+      for (const t of trains.values()) if (!t.off) b.extend(lngLat(t.at));
+      wantFly = false;
       setCenter(false);
-      map.flyToBounds(b, { duration: 1, paddingTopLeft: [40, 90], paddingBottomRight: [40, 170] });
+      leaveDriver();
+      fit(b.isEmpty() ? SWEDEN : b, { padding: 40 });
+    };
+    // where the user is: a blue dot
+    let meMarker: Marker | null = null;
+    const locate = (at: LatLon) => {
+      if (!meMarker) {
+        const el = document.createElement("div");
+        el.className = "me";
+        meMarker = new Marker({ element: el, subpixelPositioning: true });
+      }
+      meMarker.setLngLat(lngLat(at)).addTo(map);
+      wantFly = false;
+      setCenter(false);
+      const level = leaveDriver();
+      map.flyTo({
+        center: lngLat(at), zoom: Math.max(map.getZoom(), FOLLOW_ZOOM), padding: pad(), duration: 1200,
+        ...(level ? { pitch: 0, bearing: 0 } : {}),
+      });
     };
     ctl.current = {
-      follow, unfollow, fitAll, fitRoute, openStation, closeStation, applyFilter,
+      select, fitAll, fitRoute, applyFilter, locate, showDisruptions,
+      recenter: () => { const t = trains.get(followedRef.current ?? ""); if (t) focus(t); else fitRoute(); },
+      station: openStation,
       zoom: d => (d > 0 ? map.zoomIn() : map.zoomOut()),
+      driver: setDriverView,
+      north: () => { leaveDriver(); map.easeTo({ bearing: 0, pitch: 0, padding: pad(), duration: 600 }); },
+      insets: syncPadding,
     };
-    map.on("dragstart", () => setCenter(false));   // user takes over the map → stop centring
-    map.on("zoomstart", () => { flying = true; });
-    map.on("zoomend", () => { flying = false; });
+    // the user takes over the map → stop centring; turning it by hand ends the driver's view
+    map.on("dragstart", () => { setCenter(false); leaveDriver(); });
+    map.on("rotatestart", e => { if (e.originalEvent) leaveDriver(); });
+    let wasTilted = false;
+    map.on("moveend", () => {
+      const now = Math.abs(map.getBearing()) > 1 || map.getPitch() > 1;
+      if (now !== wasTilted) { wasTilted = now; setTilted(now); }
+    });
 
-    // the number card next to each train (zoomed in, hovered, or followed) also shows its speed
-    const labelSpeed = (t: TrainState) => {
+    // the number card next to each train also shows its speed, and its tail is as long as it's fast
+    const speedUI = (t: TrainState) => {
       const text = t.p.speed != null ? `${t.p.speed} km/h` : "";
       if (t.speedEl.textContent !== text) t.speedEl.textContent = text;
+      const tail = t.p.speed ? Math.min(46, Math.round(t.p.speed * 0.24)) : 0;
+      if (tail !== t.tail) { t.tail = tail; t.tm.style.setProperty("--tail", `${tail}px`); }
     };
 
     // ----- positions -----
-    const upsert = (p: Position) => {
+    const upsert = (p: Fix) => {
       if (Date.now() - p.ts > (p.freight ? FREIGHT_MAX_AGE_MS : MAX_AGE_MS)) return;
-      const ll: [number, number] = [p.lat, p.lon];
+      const ll: LatLon = [p.lat, p.lon];
       const t = trains.get(p.n);
       if (!t) {
-        const marker = L.marker(ll, { icon: icon(p.n, p.freight), keyboard: false }).addTo(map);
-        const el = marker.getElement()!, tm = el.querySelector<HTMLElement>(".tm")!, svg = el.querySelector("svg")!;
+        const parts = trainEl(p.n, p.freight);
         const state: TrainState = {
-          marker, el, tm,
-          logoEl: tm.querySelector<HTMLElement>(".tlogo")!,
-          speedEl: tm.querySelector<HTMLElement>(".tlabel i")!,
-          svg,
-          dirEl: svg.querySelector(".dir")!, nodirEl: svg.querySelector(".nodir")!, known: null, drawn: "",
-          track: new Track(ll, p.ts, p.speed, p.ahead), angle: p.bearing ?? 0, target: p.bearing, p,
+          ...parts,
+          track: new Track(ll, p.ts, p.speed, p.ahead), angle: p.bearing ?? 0, target: p.bearing, p, at: ll,
+          x: NaN, y: NaN, r: NaN, known: null, shown: null, on: false, off: false,
+          brandKey: "", tail: -1, delay: undefined,
         };
+        state.el.style.display = "none";
+        layer.appendChild(state.el);
         trains.set(p.n, state);
-        marker.on("click", () => follow(p.n));
         turn(state, TURN_MS);
         styleTrain(p.n, state);
-        labelSpeed(state);
+        speedUI(state);
+        place(state);
+        if (p.n === followedRef.current) {
+          mark(state, true);
+          if (wantFly) focus(state);
+        }
       } else {
         if (p.ts <= t.p.ts) return;          // replayed / out-of-order event
         t.track.add(ll, p.ts, p.path, p.speed, p.ahead);
         if (!p.path && p.bearing != null) t.target = p.bearing;
         t.p = p;
-        labelSpeed(t);
+        speedUI(t);
       }
     };
-
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const m_latlng = (marker: L.Marker, at: [number, number]) => { (marker as any)._latlng = L.latLng(at[0], at[1]); };
-    // after a zoom, Leaflet has placed every marker itself: redraw them all
-    map.on("zoomend viewreset", () => { for (const t of trains.values()) t.drawn = ""; });
 
     let lastFrame = performance.now(), lastFar = 0;
     const animate = (frame: number) => {
       const dt = Math.min(250, frame - lastFrame);   // cap: tab was in the background
       lastFrame = frame;
-      const zooming = m._animatingZoom;
       // Zoomed out, motion is sub-pixel anyway: update the DOM ~5×/s instead of every frame.
       const far = map.getZoom() < FAR_ZOOM;
       const drawAll = !far || frame - lastFar > 200;
       if (drawAll) lastFar = frame;
-      const view = map.getBounds().pad(0.3);
-      const followedN = followedRef.current;
-      for (const [n, t] of trains) {
+      for (const t of trains.values()) {
         const { at, dir } = t.track.step(dt);
         if (dir != null) t.target = dir;
-        const isFollowed = n === followedN;
-        // only touch the DOM for trains on screen (and the followed one)
-        if (!isFollowed && (!drawAll || !view.contains(at))) continue;
-        // Keep Leaflet's idea of the position current (zoom, getLatLng) without setLatLng(),
-        // which fires events and repositions the marker a second time.
-        m_latlng(t.marker, at);
-        if (!zooming) {
-          // write the DOM only when the train moved (many stand still at stations)
-          const pt = exactLayerPoint(at), key = `${pt.x.toFixed(1)},${pt.y.toFixed(1)}`;
-          if (key !== t.drawn) { t.drawn = key; L.DomUtil.setPosition(t.el, pt); }
-        }
-        turn(t, far ? 1000 : dt);
+        t.at = at;
+        if (drawAll) turn(t, far ? 1000 : dt);
       }
-      // keep the followed train exactly centred by panning the map by fractional pixels
-      const ft = followedN && trains.get(followedN);
-      if (ft && centerRef.current && !flying && !zooming) {
-        const off = exactLayerPoint(ft.marker.getLatLng())
-          .add(m._getMapPanePos())
-          .subtract(map.getSize().divideBy(2));
-        if (Math.abs(off.x) + Math.abs(off.y) > 0.01) {
-          m._rawPanBy(off);
-          map.fire("move");
-          if (frame - lastMoveEnd > 400) { map.fire("moveend"); lastMoveEnd = frame; } // load tiles
+      // Keep the selected train in the middle: move the map to it, a little at a time so a
+      // correction after a zoom doesn't jump. Not while the map is busy with something else.
+      const ft = trains.get(followedRef.current ?? "");
+      let moved = false;
+      if (ft && centerRef.current && !map.isMoving()) {
+        const c = map.getCenter(), k = Math.min(1, dt / 160);
+        const lng = c.lng + (ft.at[1] - c.lng) * k, lat = c.lat + (ft.at[0] - c.lat) * k;
+        let turnTo: number | undefined;
+        if (driverRef.current && ft.target != null) {
+          const b = map.getBearing(), d = ((ft.angle - b) % 360 + 540) % 360 - 180;
+          if (Math.abs(d) > 0.03) turnTo = b + d * Math.min(1, dt / 700);
+        }
+        if (turnTo != null || Math.abs(lng - c.lng) > 2e-8 || Math.abs(lat - c.lat) > 1e-8) {
+          map.jumpTo(turnTo != null ? { center: [lng, lat], bearing: turnTo } : { center: [lng, lat] });
+          moved = true;   // "move" placed every train
         }
       }
+      if (!moved && drawAll) placeAll();
       raf = requestAnimationFrame(animate);
     };
     raf = requestAnimationFrame(animate);
@@ -531,91 +727,133 @@ export default function TrainMap() {
       const now = Date.now();
       for (const [n, t] of trains) {
         if (now - t.p.ts > (t.p.freight ? FREIGHT_MAX_AGE_MS : MAX_AGE_MS)) {
-          if (n === followedRef.current) unfollow();
-          map.removeLayer(t.marker); trains.delete(n); continue;
+          if (n === followedRef.current) {
+            setCenter(false);
+            if (leaveDriver()) map.easeTo({ pitch: 0, bearing: 0, padding: pad(), duration: 600 });
+          }
+          t.el.remove();
+          trains.delete(n);
+          continue;
         }
-        cls(t, "stale", !t.p.freight && now - t.p.ts > STALE_MS);
+        t.tm.classList.toggle("stale", !t.p.freight && now - t.p.ts > STALE_MS);
       }
       setLive(now - lastEvent < 30_000);
-      setRows([...trains.values()]
-        .map(({ p }) => {
-          const inf = info[p.n];
-          return {
-            n: p.n,
-            from: inf?.from ?? "–",
-            to: inf?.to ?? "–",
-            product: inf?.product ?? (p.freight ? "Godståg" : "Tåg"),
-            brand: brandFor(p.n, p.freight),
-            speed: p.speed,
-            age: Math.round((now - p.ts) / 1000),
-            freight: p.freight,
-            loco: inf?.loco,
-            lengthM: inf?.lengthM,
-            weightT: inf?.weightT,
-            maxSpeed: inf?.maxSpeed,
-          };
-        })
-        .sort((a, b) => Number(a.n) - Number(b.n)));
+      const c = map.getCenter();
+      setCentre(prev => (Math.abs(prev[0] - c.lat) < 1e-3 && Math.abs(prev[1] - c.lng) < 1e-3 ? prev : [c.lat, c.lng]));
+      setRows([...trains.values()].map(({ p, at }) => {
+        const inf = info[p.n];
+        return {
+          n: p.n,
+          from: inf?.from ?? "–",
+          to: inf?.to ?? "–",
+          product: inf?.product ?? (p.freight ? "Godståg" : "Tåg"),
+          brand: brandFor(p.n, p.freight),
+          speed: p.speed,
+          age: Math.round((now - p.ts) / 1000),
+          freight: p.freight,
+          lat: at[0], lon: at[1],
+          delay: p.freight ? undefined : inf?.delayMin,
+          loco: inf?.loco, lengthM: inf?.lengthM, weightT: inf?.weightT, maxSpeed: inf?.maxSpeed,
+        };
+      }));
     }, 1000);
 
     // Positions: the server follows Trafikverket's live stream and stores every train's
     // latest fix; we poll for what's new since the last answer. The first answer is every
     // train seen in the last 10 minutes.
-    let cursor: number | undefined, pollTimer = 0, stopped = false;
+    let cursor: number | undefined, pollTimer = 0;
     const poll = async () => {
       try {
-        const first = cursor === undefined;
-        const res = await api.trains.positions.call(first ? {} : { since: cursor });
+        const res = await api.trains.positions.call(cursor === undefined ? {} : { since: cursor });
         if (stopped) return;   // the map was taken down while we waited
         cursor = res.cursor;
         lastEvent = Date.now();
-        res.fixes.sort((a, b) => a.ts - b.ts).forEach(p => upsert(p));
-        if (!fitted && trains.size) {
-          map.fitBounds(L.featureGroup([...trains.values()].map(t => t.marker)).getBounds().pad(0.05));
-          fitted = true;
+        res.fixes.sort((a, b) => a.ts - b.ts).forEach(upsert);
+        if (!polled) {
+          polled = true;
+          if (wantFly && routeStops.length && !trains.has(followedRef.current ?? "")) fitRoute();
         }
       } catch (e) {
-        console.error("positions:", e);
+        console.warn("positions:", e);
       }
       if (!stopped) pollTimer = window.setTimeout(poll, POLL_MS);
     };
     poll();
 
-    loadInfo().then(applyFilter);
-    const infoTimer = setInterval(() => loadInfo().then(applyFilter), 5 * 60_000);
+    loadInfo();
+    const infoTimer = setInterval(loadInfo, INFO_REFRESH_MS);
 
     return () => {
       stopped = true;
+      ctl.current = NOOP_CTL;
+      offTheme();
       clearTimeout(pollTimer);
       clearInterval(tick);
       clearInterval(infoTimer);
       clearInterval(routeTimer);
       clearInterval(splitTimer);
+      clearInterval(disruptionTimer);
       cancelAnimationFrame(raf);
       map.remove();
     };
   }, []);
 
-  const chooseBrand = (k: string | null) => {
-    brandRef.current = k;
-    setBrandKey(k);
+  // ----- the URL drives the map -----
+  useEffect(() => { ctl.current.select(train ?? null); }, [train]);
+  useEffect(() => { ctl.current.station(station ?? null); }, [station]);
+  useEffect(() => {
+    filterRef.current = { traffic, brand: brandKey, lateOnly };
     ctl.current.applyFilter();
+  }, [traffic, brandKey, lateOnly]);
+  useEffect(() => { setCardSnap("half"); }, [train, station]);
+  act.current = {
+    train: n => { if (n === train) ctl.current.recenter(); else go(`/tag/${encodeURIComponent(n)}`); },
+    station: sig => { if (sig !== station) go(`/station/${encodeURIComponent(sig)}`); },
   };
-  const chooseTraffic = (t: TrafficFilter) => {
-    trafficRef.current = t;
-    setTraffic(t);
-    brandRef.current = null;
-    setBrandKey(null);
-    ctl.current.applyFilter();
-  };
+  const pickTrain = (n: string) => { act.current.train(n); setQ(""); searchEl.current?.blur(); if (isPhone()) setListSnap("peek"); };
+  const pickStation = (sig: string) => { act.current.station(sig); setQ(""); searchEl.current?.blur(); if (isPhone()) setListSnap("peek"); };
+  const close = () => go("/");
 
+  // ----- the panels tell the map how much of it they cover -----
+  const detail = train ?? station;
+  const { w, h } = useViewport();
+  const phone = w <= 700;
+  const sheet = Math.min(sheetHeights(detail ? 132 : 118, h)[detail ? cardSnap : listSnap], Math.round(h * 0.5));
+  const insets = useMemo<PaddingOptions>(() => (phone
+    ? { top: 56, left: 0, right: 0, bottom: sheet }
+    // (the bottom: the "right now" cards, when there's room for them: see .pulse.float in styles.css)
+    : { top: 12, left: PANEL_W + 24, right: detail ? CARD_W + 24 : 0, bottom: w > (detail ? 1640 : 1240) ? 96 : 12 }),
+  [phone, sheet, w, !!detail]);   // eslint-disable-line react-hooks/exhaustive-deps
+  insetsRef.current = insets;   // read by every camera move (also the ones this render's effects start)
+  useEffect(() => { ctl.current.insets(); }, [insets]);
+
+  // ----- keys: "/" searches, Esc backs out -----
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const typing = /^(INPUT|TEXTAREA|SELECT)$/.test((e.target as Element | null)?.tagName ?? "");
+      if (e.key === "/" && !typing && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        e.preventDefault();
+        searchEl.current?.focus();
+        searchEl.current?.select();
+      } else if (e.key === "Escape" && !typing && detail) close();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [detail]);
+
+  useEffect(() => {
+    if (!toast) return;
+    const t = setTimeout(() => setToast(null), 2600);
+    return () => clearTimeout(t);
+  }, [toast]);
+
+  // ----- the list -----
   const passengerCount = useMemo(() => rows.filter(r => !r.freight).length, [rows]);
   const freightCount = rows.length - passengerCount;
   const trafficRows = useMemo(
     () => (traffic === "all" ? rows : rows.filter(r => (traffic === "freight" ? r.freight : !r.freight))),
     [rows, traffic],
   );
-
   // companies by number of trains running, for the filter chips (doubles as the colour legend)
   const brands = useMemo(() => {
     const count = new Map<string, { brand: Brand; n: number }>();
@@ -625,205 +863,363 @@ export default function TrainMap() {
     }
     return [...count.values()].sort((a, b) => b.n - a.n);
   }, [trafficRows]);
-  const activeBrand = brands.find(b => b.brand.key === brandKey)?.brand;
+  const lateCount = useMemo(() => trafficRows.filter(r => (r.delay ?? 0) >= LATE_MIN).length, [trafficRows]);
 
+  const origin = me ?? centre;
   const s = q.trim().toLowerCase();
-  const visibleRows = useMemo(
-    () => trafficRows.filter(r => (!brandKey || r.brand.key === brandKey)
-      && (!s || `${r.n} ${r.from} ${r.to} ${r.product} ${r.brand.name} ${r.loco ?? ""}`.toLowerCase().includes(s))),
-    [trafficRows, brandKey, s],
-  );
+  const listed = useMemo(() => {
+    // a search looks through every train, also the ones the filters hide
+    const list = (s
+      ? rows.filter(r => `${r.n} ${r.from} ${r.to} ${r.product} ${r.brand.name} ${r.loco ?? ""}`.toLowerCase().includes(s))
+      : trafficRows.filter(r => (!brandKey || r.brand.key === brandKey) && (!lateOnly || (r.delay ?? 0) >= LATE_MIN)))
+      .map(r => ({ ...r, dist: metres(origin, [r.lat, r.lon]) }));
+    const by: Record<Sort, (a: typeof list[number], b: typeof list[number]) => number> = {
+      near: (a, b) => a.dist - b.dist,
+      fast: (a, b) => (b.speed ?? -1) - (a.speed ?? -1) || a.dist - b.dist,
+      late: (a, b) => (b.delay ?? -1) - (a.delay ?? -1) || a.dist - b.dist,
+    };
+    return list.sort(by[sort]);
+  }, [rows, trafficRows, brandKey, lateOnly, s, sort, origin]);
+  const liveTrains = useMemo(() => new Set(rows.map(r => r.n)), [rows]);
+  const boards = useMemo(() => new Set(stations.map(x => x.sig)), [stations]);
   const stationHits = useMemo(
     () => (s.length >= 2 ? stations.filter(st => st.name.toLowerCase().includes(s)).slice(0, 6) : []),
     [stations, s],
   );
-  const liveTrains = useMemo(() => new Set(rows.map(r => r.n)), [rows]);
-  const hud = followed ? rows.find(r => r.n === followed) : undefined;
-  const nextStop = route?.number === followed
-    ? route.stops.find(s => s.advertised && !s.passed && !s.canceled)
-    : undefined;
-  const shownCount = brandKey ? trafficRows.filter(r => r.brand.key === brandKey).length : trafficRows.length;
-  const pillLabel = activeBrand
-    ? activeBrand.name
-    : traffic === "freight"
-      ? "godståg"
-      : traffic === "passenger"
-        ? "persontåg"
-        : "tåg live";
+  // trains running today that aren't out on the tracks right now: their route can still be shown
+  const idleHits = useMemo(() => {
+    if (s.length < 2) return [];
+    const hits = Object.values(info)
+      .filter(t => !liveTrains.has(t.number) && `${t.number} ${t.from} ${t.to} ${t.product}`.toLowerCase().includes(s))
+      .slice(0, 8);
+    // any train number can be looked up, also one that runs later today
+    if (/^\d{1,6}$/.test(s) && !liveTrains.has(s) && !hits.some(t => t.number === s)) {
+      hits.unshift({ number: s, from: "", to: "", product: "", owner: "", freight: false });
+    }
+    return hits;
+  }, [info, liveTrains, s]);
+  const nearest = useMemo(() => {
+    if (!me || !stations.length) return null;
+    return stations.reduce((best, st) => (metres(me, [st.lat, st.lon]) < metres(me, [best.lat, best.lon]) ? st : best));
+  }, [me, stations]);
+
+  // everything Enter can open, in the order it's shown: for the arrow keys
+  const shownRows = listed.slice(0, LIST_LIMIT);
+  const options = [
+    ...stationHits.map(st => ({ id: `s${st.sig}`, open: () => pickStation(st.sig) })),
+    ...shownRows.map(r => ({ id: `t${r.n}`, open: () => pickTrain(r.n) })),
+    ...idleHits.map(t => ({ id: `i${t.number}`, open: () => pickTrain(t.number) })),
+  ];
+  const activeId = s ? options[Math.min(active, options.length - 1)]?.id : undefined;
+  useEffect(() => { setActive(0); }, [s]);
+  useEffect(() => {
+    if (activeId) document.getElementById(`opt-${activeId}`)?.scrollIntoView({ block: "nearest" });
+  }, [activeId]);
+  const onSearchKey = (e: React.KeyboardEvent) => {
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      e.preventDefault();
+      setActive(a => Math.max(0, Math.min(options.length - 1, a + (e.key === "ArrowDown" ? 1 : -1))));
+    } else if (e.key === "Enter") {
+      options[Math.min(active, options.length - 1)]?.open();
+    } else if (e.key === "Escape") {
+      if (q) setQ(""); else searchEl.current?.blur();
+    }
+  };
+
+  // ----- right now, in four numbers -----
+  const pulse = useMemo(() => {
+    let fastest: Row | undefined, heaviest: Row | undefined, known = 0, onTime = 0;
+    for (const r of rows) {
+      if (r.speed != null && (!fastest || r.speed > fastest.speed!)) fastest = r;
+      if (r.weightT && (!heaviest || r.weightT > heaviest.weightT!)) heaviest = r;
+      if (!r.freight && r.delay != null) { known++; if (r.delay < LATE_MIN) onTime++; }
+    }
+    return { fastest, heaviest, punctual: known ? Math.round((onTime / known) * 100) : null, late: known - onTime };
+  }, [rows]);
+
+  const hud = train ? rows.find(r => r.n === train) : undefined;
+  const openStation = station ? stations.find(x => x.sig === station) : undefined;
+  const share = (title: string) => {
+    const url = location.origin + location.pathname;
+    if (phone && navigator.share) navigator.share({ title, url }).catch(() => {});
+    else if (navigator.clipboard) navigator.clipboard.writeText(url).then(() => setToast("Länken är kopierad"), () => setToast(url));
+    else setToast(url);
+  };
+  const switchTheme = () => {
+    const t = nextTheme();
+    setTheme(t);
+    setToast(THEME[t].toast);
+  };
+
+  const nearMe = () => {
+    if (!navigator.geolocation) { setToast("Webbläsaren kan inte ge din position"); return; }
+    navigator.geolocation.getCurrentPosition(
+      pos => {
+        const at: LatLon = [pos.coords.latitude, pos.coords.longitude];
+        setMe(at);
+        ctl.current.locate(at);
+        setParams({ sort: null });
+        if (!phone || !detail) setToast("Visar tågen närmast dig");
+      },
+      () => setToast("Kunde inte hämta din position"),
+      { timeout: 10_000, maximumAge: 60_000 },
+    );
+  };
+  const title = train
+    ? `Tåg ${train}${hud && hud.to !== "–" ? ` mot ${hud.to}` : info[train]?.to ? ` mot ${info[train].to}` : ""} · Tuff`
+    : station ? `${openStation?.name ?? station} · Tuff` : "Tuff — Sveriges tåg live";
+
+  const pulseCards = (
+    <>
+      <button onClick={() => { if (detail) close(); ctl.current.fitAll(); }}>
+        <small>På spåren nu</small>
+        <b className="mono">{rows.length || "–"}</b>
+        <span>{passengerCount} person · {freightCount} gods</span>
+      </button>
+      <button disabled={!pulse.fastest} onClick={() => pulse.fastest && pickTrain(pulse.fastest.n)}>
+        <small>Snabbast</small>
+        <b className="mono">{pulse.fastest?.speed ?? "–"}<i>km/h</i></b>
+        <span>{pulse.fastest ? `Tåg ${pulse.fastest.n}${pulse.fastest.to !== "–" ? ` mot ${pulse.fastest.to}` : ""}` : " "}</span>
+      </button>
+      <button disabled={pulse.punctual == null} aria-pressed={lateOnly}
+        onClick={() => setParams(lateOnly ? { sena: null, sort: null } : { sena: "1", sort: "sena", visa: null, bolag: null })}>
+        <small>I tid</small>
+        <b className="mono">{pulse.punctual ?? "–"}<i>%</i></b>
+        <span>{pulse.punctual == null ? " " : `${pulse.late} försenade`}</span>
+      </button>
+      <button disabled={!pulse.heaviest} onClick={() => pulse.heaviest && pickTrain(pulse.heaviest.n)}>
+        <small>Tyngst</small>
+        <b className="mono">{pulse.heaviest?.weightT?.toLocaleString("sv-SE") ?? "–"}<i>ton</i></b>
+        <span>{pulse.heaviest ? `Tåg ${pulse.heaviest.n} · ${pulse.heaviest.brand.name}` : " "}</span>
+      </button>
+      {disruptions > 0 && (
+        <button className="alert" onClick={() => ctl.current.showDisruptions()}>
+          <small>Störningar</small>
+          <b className="mono">{disruptions}</b>
+          <span>visa på kartan</span>
+        </button>
+      )}
+    </>
+  );
 
   return (
     <div
-      className={`${hud ? "has-hud" : ""}${board ? " has-board" : ""}${followed ? " sel" : ""}`}
+      className={`app${train ? " sel" : ""}${detail ? " has-detail" : ""}${driver ? " driving" : ""}`}
+      style={{ "--sheet": `${sheet}px` } as React.CSSProperties}
     >
-      <div ref={mapEl} className="map" />
+      <title>{title}</title>
+      <div ref={mapEl} className="map" role="application" aria-label="Karta" />
+      {broken && (
+        <div className="page-state glass">
+          <h2>Kartan kunde inte starta</h2>
+          <p>Webbläsaren saknar WebGL, som kartan ritas med.</p>
+        </div>
+      )}
 
       <header className="brand glass">
         <Logo />
         <div>
-          <div className="word">Tuff</div>
+          <h1 className="word">Tuff</h1>
           <div className="sub">Sveriges tåg i realtid</div>
         </div>
+        <span className={`dot${live ? " live" : ""}`} title={live ? "Live" : "Ansluter…"} />
         <Clock />
       </header>
 
-      <div className="panel">
-        <button className="pill glass" onClick={() => setListOpen(o => !o)} aria-expanded={listOpen}>
-          <span className={`dot${live ? " live" : ""}`} />
-          <span className="count mono">{shownCount}</span>
-          {activeBrand && <BrandBadge brand={activeBrand} size="sm" />}
-          <span className="state">{live ? pillLabel : "ansluter…"}</span>
-          <svg className="chev" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round"><path d="M4 6l4 4 4-4" /></svg>
-        </button>
-
-        {listOpen && (
-          <section className="sheet glass">
-            <div className="sheet-head">
-              <div className="sheet-title">
-                <h2>Tåg i trafik</h2>
-                <span>{visibleRows.length} av {rows.length}</span>
-              </div>
-              <label className="search">
-                <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round"><circle cx="7" cy="7" r="4.5" /><path d="M10.5 10.5L14 14" /></svg>
-                <input value={q} onChange={e => setQ(e.target.value)} placeholder="Sök tåg, station eller bolag" />
-              </label>
-              <div className="seg seg-3" role="tablist" aria-label="Trafikslag">
-                <button role="tab" aria-selected={traffic === "all"} onClick={() => chooseTraffic("all")}>
-                  Alla <i>{rows.length}</i>
-                </button>
-                <button role="tab" aria-selected={traffic === "passenger"} onClick={() => chooseTraffic("passenger")}>
-                  Persontåg <i>{passengerCount}</i>
-                </button>
-                <button role="tab" aria-selected={traffic === "freight"} onClick={() => chooseTraffic("freight")}>
-                  Godståg <i>{freightCount}</i>
-                </button>
-              </div>
-              <div className="chips" role="listbox" aria-label="Filtrera på tågbolag">
-                <button className={!brandKey ? "on" : ""} onClick={() => chooseBrand(null)}>Alla <i>{trafficRows.length}</i></button>
-                {brands.map(({ brand: b, n }) => (
-                  <button key={b.key} className={brandKey === b.key ? "on" : ""}
-                    onClick={() => chooseBrand(brandKey === b.key ? null : b.key)}>
-                    <BrandBadge brand={b} size="xs" /><span>{b.name}</span> <i>{n}</i>
-                  </button>
-                ))}
-              </div>
-            </div>
-            <ul className="rows">
-              {stationHits.length > 0 && <li className="group">Stationer</li>}
-              {stationHits.map(st => (
-                <li key={st.sig}>
-                  <button className="row station" onClick={() => { ctl.current.openStation(st.sig); setListOpen(false); }}>
-                    <span className="badge station-badge">
-                      <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6"><circle cx="8" cy="8" r="3.5" /></svg>
-                    </span>
-                    <span className="route"><b>{st.name}</b><small>Avgångar och ankomster</small></span>
-                    <span />
-                  </button>
-                </li>
-              ))}
-              {stationHits.length > 0 && visibleRows.length > 0 && <li className="group">Tåg</li>}
-              {visibleRows.slice(0, LIST_LIMIT).map(r => (
-                <li key={r.n}>
-                  <button
-                    className={`row${r.n === followed ? " active" : ""}${r.age * 1000 > STALE_MS ? " stale" : ""}`}
-                    onClick={() => { ctl.current.follow(r.n); if (window.innerWidth < 600) setListOpen(false); }}
-                  >
-                    <span className="badge-pair"><BrandBadge brand={r.brand} /><span className="num mono">{r.n}</span></span>
-                    <span className="route">
-                      <b>{r.to}</b>
-                      <small>
-                        {r.freight
-                          ? `Godståg · från ${r.from}${r.loco ? ` · ${r.loco}` : ""}`
-                          : `${r.product} · från ${r.from}`}
-                      </small>
-                    </span>
-                    <span className="spd mono">{r.speed != null ? <>{r.speed}<i>km/h</i></> : "–"}</span>
-                  </button>
-                </li>
-              ))}
-              {visibleRows.length > LIST_LIMIT && (
-                <li className="empty">Visar {LIST_LIMIT} av {visibleRows.length} – sök för att hitta fler</li>
-              )}
-              {!visibleRows.length && !stationHits.length && (
-                <li className="empty">{rows.length ? "Inga träffar" : "Inga tåg just nu"}</li>
-              )}
-            </ul>
-          </section>
-        )}
-      </div>
-
-      {board && (
-        <StationBoard
-          sig={board}
-          liveTrains={liveTrains}
-          onFollow={n => {
-            // not enough room for both on smaller screens: close the board so the train is visible
-            if (window.innerWidth < 900) ctl.current.closeStation();
-            ctl.current.follow(n);
-          }}
-          onClose={() => ctl.current.closeStation()}
-        />
-      )}
-
-      {hud && (
-        <div className="hud glass" role="status">
-          <button className="hud-close glass" onClick={() => ctl.current.unfollow()}>
-            <svg viewBox="0 0 14 14" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round"><path d="M3.5 3.5l7 7M10.5 3.5l-7 7" /></svg>
-            Stäng
-          </button>
-          <div style={{ minWidth: 0 }}>
-            <div className="eyebrow">
-              <BrandBadge brand={hud.brand} size="md" />
-              <span className="badge mono">{hud.n}</span>
-              <span className="product">{hud.product}</span>
-              {hud.freight && <span className="sched-tag">Tågplan T27</span>}
-            </div>
-            <div className="dest">{hud.to}</div>
-            {nextStop ? (
-              <div className="from">
-                nästa <b>{nextStop.name}</b> {stopTime(nextStop)}
-                {lateMin(nextStop) > 0 && <span className="late"> +{lateMin(nextStop)} min</span>}
-                {" "}· {hud.freight ? "enligt tidtabell" : `uppdaterad ${ageText(hud.age)} sedan`}
-              </div>
-            ) : (
-              <div className="from">
-                från {hud.from} · {hud.freight ? "enligt tidtabell" : `uppdaterad ${ageText(hud.age)} sedan`}
-              </div>
-            )}
-            {hud.freight && freightSpecs(hud) && (
-              <div className="specs mono">{freightSpecs(hud)}</div>
-            )}
-            <div className="hud-actions">
-              {route?.number === followed && (
-                <button onClick={() => ctl.current.fitRoute()}>
-                  Hela rutten · {route.stops[0].name} – {route.stops[route.stops.length - 1].name}
-                </button>
-              )}
-              {!centered && <button onClick={() => ctl.current.follow(hud.n)}>Följ tåget</button>}
-            </div>
+      <Sheet className="side glass" label="Tåg i trafik" snap={listSnap} onSnap={setListSnap} peek={118}>
+        <div className="side-head" data-grab>
+          <label className="search">
+            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round"><circle cx="7" cy="7" r="4.5" /><path d="M10.5 10.5L14 14" /></svg>
+            <input
+              ref={searchEl} value={q} type="search" enterKeyHint="search" autoComplete="off" spellCheck={false}
+              placeholder="Sök tåg, station eller bolag" aria-label="Sök tåg, station eller bolag"
+              role="combobox" aria-expanded={!!s} aria-controls="results" aria-activedescendant={activeId ? `opt-${activeId}` : undefined}
+              onChange={e => setQ(e.target.value)} onKeyDown={onSearchKey}
+              onFocus={() => { if (isPhone()) setListSnap("full"); }}
+            />
+            {q ? <button className="clear" aria-label="Rensa sökningen" onClick={() => { setQ(""); searchEl.current?.focus(); }}>×</button> : <kbd>/</kbd>}
+          </label>
+          <div className="pulse inline">{pulseCards}</div>
+          <div className="seg seg-3" role="tablist" aria-label="Trafikslag">
+            <button role="tab" aria-selected={traffic === "all"} onClick={() => setParams({ visa: null, bolag: null })}>
+              Alla <i>{rows.length}</i>
+            </button>
+            <button role="tab" aria-selected={traffic === "passenger"} onClick={() => setParams({ visa: "person", bolag: null })}>
+              Persontåg <i>{passengerCount}</i>
+            </button>
+            <button role="tab" aria-selected={traffic === "freight"} onClick={() => setParams({ visa: "gods", bolag: null })}>
+              Godståg <i>{freightCount}</i>
+            </button>
           </div>
-          <div className="speed mono">
-            <b>{hud.speed ?? "–"}</b>
-            <span>km/h</span>
-          </div>
-          <button className="icon-btn" aria-label="Sluta följa" onClick={() => ctl.current.unfollow()}>
-            <svg viewBox="0 0 14 14" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round"><path d="M3.5 3.5l7 7M10.5 3.5l-7 7" /></svg>
-          </button>
+          <Chips className="sorts" label="Sortering">
+            <button aria-pressed={sort === "near"} onClick={() => setParams({ sort: null })}
+              title={me ? "Närmast dig" : "Närmast kartans mitt"}>Närmast</button>
+            <button aria-pressed={sort === "fast"} onClick={() => setParams({ sort: "snabbast" })}>Snabbast</button>
+            <button aria-pressed={sort === "late"} onClick={() => setParams({ sort: "sena" })}>Mest sena</button>
+            <button className="toggle" aria-pressed={lateOnly} onClick={() => setParams({ sena: lateOnly ? null : "1" })}>
+              <span className="ringmark" /> Bara försenade <i>{lateCount}</i>
+            </button>
+          </Chips>
+          <Chips label="Filtrera på tågbolag">
+            <button aria-pressed={!brandKey} onClick={() => setParams({ bolag: null })}>Alla bolag</button>
+            {brands.map(({ brand: b, n }) => (
+              <button key={b.key} aria-pressed={brandKey === b.key}
+                onClick={() => setParams({ bolag: brandKey === b.key ? null : b.key })}>
+                <BrandBadge brand={b} size="xs" /><span>{b.name}</span> <i>{n}</i>
+              </button>
+            ))}
+          </Chips>
         </div>
+
+        <ul className="rows" id="results" role="listbox" aria-label="Tåg och stationer">
+          {nearest && !s && (
+            <li>
+              <button className="row station near" onClick={() => pickStation(nearest.sig)}>
+                <span className="badge station-badge"><StationIcon /></span>
+                <span className="route"><b>{nearest.name}</b><small>Närmaste station · {km(metres(me!, [nearest.lat, nearest.lon]))} bort</small></span>
+                <span className="go">Tavla</span>
+              </button>
+            </li>
+          )}
+          {stationHits.length > 0 && <li className="group" role="presentation">Stationer</li>}
+          {stationHits.map(st => (
+            <li key={st.sig} role="presentation">
+              <button id={`opt-s${st.sig}`} role="option" aria-selected={activeId === `s${st.sig}`}
+                className="row station" onClick={() => pickStation(st.sig)}>
+                <span className="badge station-badge"><StationIcon /></span>
+                <span className="route"><b>{st.name}</b><small>Avgångar och ankomster</small></span>
+                <span className="go">Tavla</span>
+              </button>
+            </li>
+          ))}
+          {stationHits.length > 0 && listed.length > 0 && <li className="group" role="presentation">På spåren nu</li>}
+          {shownRows.map(r => (
+            <li key={r.n} role="presentation">
+              <button
+                id={`opt-t${r.n}`} role="option" aria-selected={s ? activeId === `t${r.n}` : r.n === train}
+                className={`row${r.n === train ? " active" : ""}${r.age * 1000 > STALE_MS && !r.freight ? " stale" : ""}`}
+                onClick={() => pickTrain(r.n)}
+              >
+                <span className="badge-pair"><BrandBadge brand={r.brand} /><span className="num mono">{r.n}</span></span>
+                <span className="route">
+                  <b>{r.to}</b>
+                  <small>
+                    {r.freight ? `Godståg · från ${r.from}${r.loco ? ` · ${r.loco}` : ""}` : `${r.product} · från ${r.from}`}
+                  </small>
+                </span>
+                <span className="side-nums mono">
+                  <b>{r.speed != null ? <>{r.speed}<i>km/h</i></> : "–"}</b>
+                  <small>
+                    {(r.delay ?? 0) >= LATE_MIN && <em className={lateClass(r.delay)}>+{r.delay}</em>}
+                    {km(r.dist)}
+                  </small>
+                </span>
+              </button>
+            </li>
+          ))}
+          {listed.length > LIST_LIMIT && (
+            <li className="empty">Visar {LIST_LIMIT} av {listed.length} – sök för att hitta fler</li>
+          )}
+          {idleHits.length > 0 && <li className="group" role="presentation">Inte på spåren just nu</li>}
+          {idleHits.map(t => (
+            <li key={t.number} role="presentation">
+              <button id={`opt-i${t.number}`} role="option" aria-selected={activeId === `i${t.number}`}
+                className="row idle" onClick={() => pickTrain(t.number)}>
+                <span className="badge-pair">
+                  {t.product ? <BrandBadge product={t.product} owner={t.owner} /> : <span className="badge station-badge"><StationIcon /></span>}
+                  <span className="num mono">{t.number}</span>
+                </span>
+                <span className="route">
+                  <b>{t.to || `Tåg ${t.number}`}</b>
+                  <small>{t.product ? `${t.product} · från ${t.from}` : "Dagens tidtabell"}</small>
+                </span>
+                <span className="go">Visa rutt</span>
+              </button>
+            </li>
+          ))}
+          {!listed.length && !stationHits.length && !idleHits.length && (
+            <li className="empty">{rows.length ? "Inga träffar" : live ? "Inga tåg just nu" : "Ansluter…"}</li>
+          )}
+        </ul>
+
+        <footer className="legend" aria-label="Teckenförklaring">
+          <span><i className="lg gps" />GPS live</span>
+          <span><i className="lg plan" />Enligt tågplan</span>
+          <span><i className="lg ring" />Försenat</span>
+          <span><i className="lg stop" />Störning</span>
+        </footer>
+      </Sheet>
+
+      {train && (
+        <Sheet className="detail glass" label={`Tåg ${train}`} snap={cardSnap} onSnap={setCardSnap} peek={132}>
+          <TrainCard
+            number={train} row={hud} info={info[train]}
+            route={route?.number === train ? route : null} failed={routeFailed} left={left}
+            centered={centered} driver={driver} boards={boards}
+            onCenter={() => ctl.current.recenter()}
+            onDriver={() => ctl.current.driver(!driver)}
+            onFit={() => { ctl.current.fitRoute(); if (phone) setCardSnap("peek"); }}
+            onShare={() => share(`Tåg ${train}`)}
+            onClose={close}
+          />
+        </Sheet>
       )}
+      {station && !train && (
+        <Sheet className="detail glass" label={`Station ${openStation?.name ?? station}`} snap={cardSnap} onSnap={setCardSnap} peek={132}>
+          <StationBoard
+            sig={station} name={openStation?.name} liveTrains={liveTrains}
+            away={me && openStation ? metres(me, [openStation.lat, openStation.lon]) : null}
+            nearest={!!nearest && nearest.sig === station}
+            onTrain={pickTrain}
+            onShare={() => share(openStation?.name ?? station)}
+            onClose={close}
+          />
+        </Sheet>
+      )}
+
+      <div className="pulse float" aria-label="Just nu">{pulseCards}</div>
 
       <div className="controls glass">
+        <button aria-label="Nära mig" title="Nära mig" className={me ? "on" : ""} onClick={nearMe}>
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"><path d="M13.5 2.5L2.5 7l4.6 1.9L9 13.5z" /></svg>
+        </button>
+        {(tilted || driver) && (
+          <button aria-label="Norr upp" title="Norr upp" onClick={() => ctl.current.north()}>
+            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"><path d="M8 2l3 6H5z" fill="currentColor" /><path d="M5 8l3 6 3-6" /></svg>
+          </button>
+        )}
         <button aria-label="Zooma in" onClick={() => ctl.current.zoom(1)}>
           <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round"><path d="M8 3v10M3 8h10" /></svg>
         </button>
         <button aria-label="Zooma ut" onClick={() => ctl.current.zoom(-1)}>
           <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round"><path d="M3 8h10" /></svg>
         </button>
-        <button aria-label="Visa alla tåg" onClick={() => ctl.current.fitAll()}>
+        <button aria-label="Visa alla tåg" title="Visa alla tåg" onClick={() => { if (train) close(); ctl.current.fitAll(); }}>
           <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"><path d="M2.5 6V2.5H6M10 2.5h3.5V6M13.5 10v3.5H10M6 13.5H2.5V10" /></svg>
         </button>
+        <button aria-label={`Tema: ${THEME[theme].name}`} title={`Tema: ${THEME[theme].name}. Klicka för att byta.`} onClick={switchTheme}>
+          <ThemeIcon theme={theme} />
+        </button>
       </div>
+
+      <div className="attribution" dangerouslySetInnerHTML={{ __html: ATTRIBUTION }} />
+      {toast && <div className="toast glass" role="status">{toast}</div>}
     </div>
   );
+}
+
+function ThemeIcon({ theme }: { theme: Theme }) {
+  const svg = { viewBox: "0 0 16 16", fill: "none", stroke: "currentColor", strokeWidth: 1.6, strokeLinecap: "round", strokeLinejoin: "round" } as const;
+  if (theme === "light") return (
+    <svg {...svg}><circle cx="8" cy="8" r="2.8" /><path d="M8 1.5v1.6M8 12.9v1.6M1.5 8h1.6M12.9 8h1.6M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M3.4 12.6l1.1-1.1M11.5 4.5l1.1-1.1" /></svg>
+  );
+  if (theme === "dark") return <svg {...svg}><path d="M13.2 9.6A5.6 5.6 0 0 1 6.4 2.8a5.6 5.6 0 1 0 6.8 6.8z" /></svg>;
+  // following the system: half light, half dark
+  return <svg {...svg}><circle cx="8" cy="8" r="5.6" /><path d="M8 2.4a5.6 5.6 0 0 1 0 11.2z" fill="currentColor" /></svg>;
+}
+
+function StationIcon() {
+  return <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6"><circle cx="8" cy="8" r="3.5" /></svg>;
 }
 
 // Swedish time, to the second: what the timetable times and delays are measured against.

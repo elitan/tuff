@@ -8,7 +8,7 @@ use sqlx::{SqliteExecutor, SqlitePool};
 use super::railway::Snap;
 use super::speeds::{Grade, Key, Stat};
 use super::trafikverket::RawStation;
-use super::types::{Fix, MapStation, PredictionRow, TrainInfo};
+use super::types::{Disruption, Fix, MapStation, PredictionRow, TrainInfo};
 
 // ---------- refreshes ----------
 
@@ -115,7 +115,7 @@ pub async fn replace_stations(db: &SqlitePool, list: &[RawStation]) -> sqlx::Res
 
 pub async fn trains(db: &SqlitePool) -> sqlx::Result<Vec<TrainInfo>> {
     let rows = sqlx::query!(
-        "SELECT number, from_name, to_name, product, owner FROM trains ORDER BY number"
+        "SELECT number, from_name, to_name, product, owner, delay_min FROM trains ORDER BY number"
     )
     .fetch_all(db)
     .await?;
@@ -132,6 +132,7 @@ pub async fn trains(db: &SqlitePool) -> sqlx::Result<Vec<TrainInfo>> {
             length_m: None,
             weight_t: None,
             max_speed: None,
+            delay_min: r.delay_min.map(|d| d as i32),
         })
         .collect())
 }
@@ -157,17 +158,86 @@ pub async fn replace_trains(db: &SqlitePool, list: &[TrainInfo]) -> sqlx::Result
     sqlx::query!("DELETE FROM trains").execute(&mut *tx).await?;
     for t in list {
         sqlx::query!(
-            "INSERT INTO trains (number, from_name, to_name, product, owner) VALUES ($1, $2, $3, $4, $5)",
+            "INSERT INTO trains (number, from_name, to_name, product, owner, delay_min)
+             VALUES ($1, $2, $3, $4, $5, $6)",
             t.number,
             t.from,
             t.to,
             t.product,
-            t.owner
+            t.owner,
+            t.delay_min
         )
         .execute(&mut *tx)
         .await?;
     }
     mark_refreshed(&mut *tx, "trains").await?;
+    tx.commit().await
+}
+
+// ---------- disruptions ----------
+
+pub async fn disruptions(db: &SqlitePool) -> sqlx::Result<Vec<Disruption>> {
+    let rows = sqlx::query!(
+        "SELECT id, reason, header, description, place, started_at, ends_at, lat, lon, lines
+         FROM disruptions ORDER BY started_at DESC, id"
+    )
+    .fetch_all(db)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|r| Disruption {
+            id: r.id,
+            reason: r.reason,
+            header: r.header,
+            description: r.description,
+            place: r.place,
+            started_at: r.started_at.to_rfc3339(),
+            ends_at: r.ends_at.map(|t| t.to_rfc3339()),
+            lat: r.lat,
+            lon: r.lon,
+            lines: serde_json::from_value(r.lines).unwrap_or_default(),
+        })
+        .collect())
+}
+
+/// A disruption ready to store, with its times as times (the API type has them as text).
+pub struct StoredDisruption {
+    pub disruption: Disruption,
+    pub started: DateTime<Utc>,
+    pub ends: Option<DateTime<Utc>>,
+}
+
+/// Replace the disruptions with what's going on now.
+pub async fn replace_disruptions(db: &SqlitePool, list: &[StoredDisruption]) -> sqlx::Result<()> {
+    let mut tx = northstack::db::begin(db).await?;
+    sqlx::query!("DELETE FROM disruptions")
+        .execute(&mut *tx)
+        .await?;
+    for StoredDisruption {
+        disruption: d,
+        started,
+        ends,
+    } in list
+    {
+        let lines = serde_json::json!(d.lines);
+        sqlx::query!(
+            "INSERT INTO disruptions (id, reason, header, description, place, started_at, ends_at, lat, lon, lines)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) ON CONFLICT (id) DO NOTHING",
+            d.id,
+            d.reason,
+            d.header,
+            d.description,
+            d.place,
+            started,
+            ends,
+            d.lat,
+            d.lon,
+            lines
+        )
+        .execute(&mut *tx)
+        .await?;
+    }
+    mark_refreshed(&mut *tx, "disruptions").await?;
     tx.commit().await
 }
 

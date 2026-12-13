@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "DELETE FROM disruptions",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": []
+  },
+  "hash": "d4888d0b07ac0d6468dcd594baa7e36781ea949169d1070182ea48a2dd1d9a62"
+}

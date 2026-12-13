@@ -34,6 +34,35 @@ pub struct TrainInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub max_speed: Option<u16>,
+    /// Minutes behind the timetable at the latest report or forecast (0: on time).
+    /// Left out when nothing has been reported yet, and for freight (timetable only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub delay_min: Option<i32>,
+}
+
+/// An ongoing railway disruption (Trafikverket's OperativeEvent), drawn on the map.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct Disruption {
+    /// Trafikverket's event id, e.g. "O261213-036".
+    pub id: String,
+    /// The cause, e.g. "Spårväxel".
+    pub reason: String,
+    /// Public headline, when Trafikverket has written one.
+    pub header: Option<String>,
+    /// Public description, when Trafikverket has written one.
+    pub description: Option<String>,
+    /// Where: "Kil – Skåre", or a single place.
+    pub place: String,
+    /// When it started, ISO.
+    pub started_at: String,
+    /// When traffic is expected to be back to normal, ISO, if known.
+    pub ends_at: Option<String>,
+    pub lat: f64,
+    pub lon: f64,
+    /// The affected railway, along the rails: lines of [lat, lon] points.
+    pub lines: Vec<Vec<[f64; 2]>>,
 }
 
 /// A passenger station on the map.

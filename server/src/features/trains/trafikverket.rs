@@ -29,6 +29,22 @@ pub struct RawStation {
     pub lon: Option<f64>,
 }
 
+/// An ongoing disruption as Trafikverket describes it (OperativeEvent).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RawDisruption {
+    pub id: String,
+    pub reason: String,
+    pub header: Option<String>,
+    pub description: Option<String>,
+    pub start: DateTime<Utc>,
+    /// When the traffic impact in force is expected to end.
+    pub end: Option<DateTime<Utc>>,
+    pub lat: f64,
+    pub lon: f64,
+    /// Where it is: a place, or a stretch from one place to another (location signatures).
+    pub sections: Vec<(String, Option<String>)>,
+}
+
 /// One GPS fix from the position feed.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RawFix {
@@ -117,18 +133,21 @@ impl Trafikverket {
                   <GT name="AdvertisedTimeAtLocation" value="$dateadd(-0.02:00:00)"/>
                   <LT name="AdvertisedTimeAtLocation" value="$dateadd(0.01:00:00)"/></FILTER>
                 <INCLUDE>AdvertisedTrainIdent</INCLUDE><INCLUDE>ToLocation</INCLUDE><INCLUDE>FromLocation</INCLUDE>
-                <INCLUDE>InformationOwner</INCLUDE><INCLUDE>ProductInformation</INCLUDE></QUERY>"#,
+                <INCLUDE>InformationOwner</INCLUDE><INCLUDE>ProductInformation</INCLUDE>
+                <INCLUDE>AdvertisedTimeAtLocation</INCLUDE><INCLUDE>EstimatedTimeAtLocation</INCLUDE>
+                <INCLUDE>TimeAtLocation</INCLUDE><INCLUDE>Canceled</INCLUDE></QUERY>"#,
             )
             .await?;
         let name = |l: &Value| match l[0]["LocationName"].as_str() {
             Some(sig) => names.get(sig).cloned().unwrap_or_else(|| sig.to_string()),
             None => "?".to_string(),
         };
-        let mut seen = HashMap::new();
-        for a in res["TrainAnnouncement"]
+        let list = res["TrainAnnouncement"]
             .as_array()
-            .context("TrainAnnouncement")?
-        {
+            .context("TrainAnnouncement")?;
+        let late = delays(list);
+        let mut seen = HashMap::new();
+        for a in list {
             let Some(number) = a["AdvertisedTrainIdent"].as_str() else {
                 continue;
             };
@@ -157,10 +176,23 @@ impl Trafikverket {
                     length_m: None,
                     weight_t: None,
                     max_speed: None,
+                    delay_min: late.get(number).copied(),
                 }
             });
         }
         Ok(seen.into_values().collect())
+    }
+
+    /// Railway disruptions going on right now, with a traffic impact in force.
+    pub async fn disruptions(&self) -> anyhow::Result<Vec<RawDisruption>> {
+        let res = self
+            .query(
+                r#"<QUERY objecttype="OperativeEvent" namespace="ols.open" schemaversion="1" limit="500">
+                <FILTER><EQ name="EventState" value="1"/><EQ name="Deleted" value="false"/></FILTER></QUERY>"#,
+            )
+            .await?;
+        let list = res["OperativeEvent"].as_array().context("OperativeEvent")?;
+        Ok(disruptions(list, Utc::now()))
     }
 
     /// A train's timetable today, in order: one entry per place, with arrival and departure.
@@ -418,6 +450,130 @@ fn millis(iso: &str) -> Option<i64> {
         .map(|t| t.timestamp_millis())
 }
 
+fn utc(v: &Value) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(v.as_str()?)
+        .ok()
+        .map(|t| t.with_timezone(&Utc))
+}
+
+/// Minutes late per train: the forecast for its next stop if there is one, else how late its
+/// latest report was (0: on time). Trains with nothing reported or forecast aren't included.
+fn delays(list: &[Value]) -> HashMap<String, i32> {
+    #[derive(Default)]
+    struct Seen {
+        /// (timetable time, minutes late) of the latest stop with a report.
+        reported: Option<(i64, i64)>,
+        /// (timetable time, minutes late) of stops without a report that have a forecast.
+        forecasts: Vec<(i64, i64)>,
+    }
+    let mut seen: HashMap<&str, Seen> = HashMap::new();
+    for a in list {
+        if a["Canceled"].as_bool() == Some(true) {
+            continue;
+        }
+        let (Some(number), Some(planned)) = (
+            a["AdvertisedTrainIdent"].as_str(),
+            a["AdvertisedTimeAtLocation"].as_str().and_then(millis),
+        ) else {
+            continue;
+        };
+        let late = |t: i64| ((t - planned) as f64 / 60_000.0).round() as i64;
+        let s = seen.entry(number).or_default();
+        if let Some(t) = a["TimeAtLocation"].as_str().and_then(millis) {
+            if s.reported.is_none_or(|r| planned > r.0) {
+                s.reported = Some((planned, late(t)));
+            }
+        } else if let Some(t) = a["EstimatedTimeAtLocation"].as_str().and_then(millis) {
+            s.forecasts.push((planned, late(t)));
+        }
+    }
+    seen.into_iter()
+        .filter_map(|(number, s)| {
+            // a forecast for a stop the train has already left is out of date
+            let forecast = s
+                .forecasts
+                .into_iter()
+                .filter(|(p, _)| s.reported.is_none_or(|r| *p >= r.0))
+                .min_by_key(|(p, _)| *p);
+            let (_, late) = forecast.or(s.reported)?;
+            Some((number.to_string(), late.clamp(0, 999) as i32))
+        })
+        .collect()
+}
+
+/// Operative events that are railway disruptions with a traffic impact in force at `now`.
+fn disruptions(list: &[Value], now: DateTime<Utc>) -> Vec<RawDisruption> {
+    list.iter()
+        .filter_map(|e| {
+            // state 1: ongoing; traffic type 0: railway (2 is road)
+            if e["Deleted"].as_bool() == Some(true)
+                || e["EventState"].as_i64() != Some(1)
+                || e["EventTrafficType"].as_i64().unwrap_or(0) != 0
+            {
+                return None;
+            }
+            let start = utc(&e["StartDateTime"])?;
+            if start > now {
+                return None;
+            }
+            // The impact in force now, ending last. Without one the event is planned work
+            // that hasn't begun, or an internal note with nothing for travellers.
+            let (end, impact) = e["TrafficImpact"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|t| {
+                    let (from, to) = (utc(&t["StartDateTime"])?, utc(&t["EndDateTime"])?);
+                    (from <= now && to > now).then_some((to, t))
+                })
+                .max_by_key(|(to, _)| *to)?;
+            let text = |k: &str| {
+                impact["PublicMessage"][k]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            };
+            let (lat, lon) = point_sweden(e["Geometry"]["WGS84"].as_str())?;
+            let sections = e["EventSection"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|s| {
+                    let from = s["FromLocation"]["Signature"].as_str()?.to_string();
+                    let to = s["ToLocation"]["Signature"]
+                        .as_str()
+                        .filter(|t| *t != from)
+                        .map(str::to_string);
+                    Some((from, to))
+                })
+                .collect();
+            Some(RawDisruption {
+                id: e["OperativeEventId"].as_str()?.to_string(),
+                reason: e["EventType"]["Description"]
+                    .as_str()
+                    .unwrap_or("Störning")
+                    .to_string(),
+                header: text("Header"),
+                description: text("Description"),
+                start,
+                end: Some(end),
+                lat,
+                lon,
+                sections,
+            })
+        })
+        .collect()
+}
+
+/// "POINT (a b)" in Sweden -> (lat, lon), whichever way round it is written: OperativeEvent
+/// writes latitude first, the rest of the API longitude first. In Sweden the latitude
+/// (55–69) is always the larger number (longitude is 11–24).
+fn point_sweden(wkt: Option<&str>) -> Option<(f64, f64)> {
+    let (a, b) = point(wkt)?;
+    Some((a.max(b), a.min(b)))
+}
+
 /// One place in a train's timetable.
 #[derive(Debug, Clone)]
 pub struct RawCall {
@@ -592,6 +748,98 @@ mod tests {
             (59.33, 18.05, Some(120.0))
         );
         assert_eq!(f[0].ts, 1_794_819_600_000);
+    }
+
+    #[test]
+    fn delay_is_the_next_forecast_or_else_the_latest_report() {
+        let a = |n: &str, planned: &str, actual: Option<&str>, est: Option<&str>| {
+            serde_json::json!({"AdvertisedTrainIdent": n,
+              "AdvertisedTimeAtLocation": format!("2026-12-13T{planned}:00+01:00"),
+              "TimeAtLocation": actual.map(|t| format!("2026-12-13T{t}:00+01:00")),
+              "EstimatedTimeAtLocation": est.map(|t| format!("2026-12-13T{t}:00+01:00"))})
+        };
+        let mut canceled = a("9", "10:00", None, Some("10:30"));
+        canceled["Canceled"] = true.into();
+        let d = delays(&[
+            // left 3 min late, now forecast 7 min late at the next stop
+            a("1", "10:00", Some("10:03"), None),
+            a("1", "10:30", None, Some("10:37")),
+            a("1", "11:00", None, Some("11:05")),
+            // no forecast: the latest report counts (on time, a minute early is 0)
+            a("2", "10:00", Some("10:04"), None),
+            a("2", "10:20", Some("10:19"), None),
+            // a forecast for a stop it has already left is ignored
+            a("3", "10:00", None, Some("10:09")),
+            a("3", "10:20", Some("10:22"), None),
+            // a stale forecast at an earlier stop must not shadow the next stop's forecast
+            a("5", "10:00", None, Some("10:09")),
+            a("5", "10:20", Some("10:22"), None),
+            a("5", "10:30", None, Some("10:37")),
+            // not started and nothing forecast: unknown
+            a("4", "12:00", None, None),
+            canceled,
+        ]);
+        assert_eq!(d.get("1"), Some(&7));
+        assert_eq!(d.get("2"), Some(&0));
+        assert_eq!(d.get("3"), Some(&2));
+        assert_eq!(d.get("5"), Some(&7));
+        assert_eq!(d.get("4"), None);
+        assert_eq!(d.get("9"), None);
+    }
+
+    #[test]
+    fn disruptions_are_ongoing_railway_events_with_an_impact_in_force() {
+        let now = utc(&"2026-12-13T19:00:00+01:00".into()).unwrap();
+        let event = |id: &str, state: i64, impact: (&str, &str)| {
+            serde_json::json!({"OperativeEventId": id, "EventState": state, "EventTrafficType": 0,
+              "Deleted": false, "EventType": {"Description": "Spårväxel"},
+              "StartDateTime": "2026-12-13T16:45:00+01:00",
+              // latitude first, unlike the rest of the API
+              "Geometry": {"WGS84": "POINT (59.395 13.762)"},
+              "EventSection": [{"FromLocation": {"Signature": "Ve"}, "ToLocation": {"Signature": "Srr"}},
+                               {"FromLocation": {"Signature": "Kil"}}],
+              "TrafficImpact": [{"StartDateTime": impact.0, "EndDateTime": impact.1,
+                "PublicMessage": {"Header": " Växelfel i Kil ", "Description": ""}}]})
+        };
+        let mut road = event(
+            "road",
+            1,
+            ("2026-12-13T16:46:00+01:00", "2026-12-13T20:00:00+01:00"),
+        );
+        road["EventTrafficType"] = 2.into();
+        let d = disruptions(
+            &[
+                event(
+                    "now",
+                    1,
+                    ("2026-12-13T16:46:00+01:00", "2026-12-13T20:00:00+01:00"),
+                ),
+                event(
+                    "over",
+                    1,
+                    ("2026-12-13T16:46:00+01:00", "2026-12-13T18:30:00+01:00"),
+                ),
+                event(
+                    "closed",
+                    0,
+                    ("2026-12-13T16:46:00+01:00", "2026-12-13T20:00:00+01:00"),
+                ),
+                road,
+            ],
+            now,
+        );
+        assert_eq!(d.len(), 1);
+        assert_eq!(d[0].id, "now");
+        assert_eq!((d[0].lat, d[0].lon), (59.395, 13.762));
+        assert_eq!(d[0].header.as_deref(), Some("Växelfel i Kil"));
+        assert_eq!(d[0].description, None);
+        assert_eq!(
+            d[0].sections,
+            [
+                ("Ve".to_string(), Some("Srr".to_string())),
+                ("Kil".to_string(), None)
+            ]
+        );
     }
 
     #[test]

@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT number, from_name, to_name, product, owner FROM trains ORDER BY number",
+  "query": "SELECT number, from_name, to_name, product, owner, delay_min FROM trains ORDER BY number",
   "describe": {
     "columns": [
       {
@@ -57,6 +57,17 @@
             "name": "owner"
           }
         }
+      },
+      {
+        "name": "delay_min",
+        "ordinal": 5,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "trains",
+            "name": "delay_min"
+          }
+        }
       }
     ],
     "parameters": {
@@ -67,8 +78,9 @@
       false,
       false,
       false,
-      false
+      false,
+      true
     ]
   },
-  "hash": "381e106b574f2bb4af03ebf1e2a34df7a5b2e0ee8dec21e0eee46ca0746ad2c5"
+  "hash": "ff5c1d641291778512bb76f5d0b2d6daab15bca6634373bc8bcefa92bb580efa"
 }
