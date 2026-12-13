@@ -403,9 +403,11 @@ button { font: inherit; color: inherit; }
 .chips button.on .brand-badge { box-shadow: 0 0 0 1px rgba(255,255,255,.22); }
 .chips button.on .brand-badge.light-bg { box-shadow: 0 0 0 1px rgba(14,17,22,.14); }
 
-/* SJ's graphite disappears on the dark map: use a light silver there instead */
+/* very dark brand colours get a subtle lift on the dark map so they stay legible */
 @media (prefers-color-scheme: dark) {
-  .tm[data-brand="sj"] { --brand: #cfd6de !important; }
+  .tm[data-brand="malartag"] { --brand: #1b4fa8 !important; }
+  .tm[data-brand="tib"] { --brand: #27725b !important; }
+  .tm[data-brand="museum"] { --brand: #cfd6de !important; }
 }
 
 /* ───────── error and not-found pages ───────── */
