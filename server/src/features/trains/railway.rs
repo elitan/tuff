@@ -48,6 +48,8 @@ struct Graph {
     xs: Vec<f64>,
     ys: Vec<f64>,
     adj: Vec<Vec<u32>>,
+    /// Connected component id per node, so `rail_between` ignores disconnected yard stubs.
+    comp: Vec<u32>,
     grid: HashMap<(i64, i64), Vec<u32>>,
     seg_a: Vec<u32>,
     seg_b: Vec<u32>,
@@ -103,10 +105,30 @@ fn build(raw: RawGraph) -> Graph {
             }
         }
     }
+    let mut comp = vec![u32::MAX; n];
+    let mut cid = 0u32;
+    let mut stack = Vec::new();
+    for start in 0..n {
+        if comp[start] != u32::MAX {
+            continue;
+        }
+        comp[start] = cid;
+        stack.push(start as u32);
+        while let Some(u) = stack.pop() {
+            for &v in &adj[u as usize] {
+                if comp[v as usize] == u32::MAX {
+                    comp[v as usize] = cid;
+                    stack.push(v);
+                }
+            }
+        }
+        cid += 1;
+    }
     Graph {
         xs,
         ys,
         adj,
+        comp,
         grid,
         seg_a,
         seg_b,
@@ -325,14 +347,29 @@ fn simplify(pts: &[(f64, f64)], tol: f64) -> Vec<(f64, f64)> {
 pub fn rail_between(a: LatLon, b: LatLon) -> Option<Vec<LatLon>> {
     const STATION_SNAP_M: f64 = 600.0;
     let g = graph();
-    let mut from = g.candidates_within(a[0], a[1], STATION_SNAP_M);
-    let mut to = g.candidates_within(b[0], b[1], STATION_SNAP_M);
-    from.truncate(4);
-    to.truncate(4);
+    // Keep up to 2 closest candidates per connected component so a nearby disconnected yard
+    // stub can never crowd out the main line.
+    let pick = |lat: f64, lon: f64| {
+        let mut per_comp: HashMap<u32, usize> = HashMap::new();
+        g.candidates_within(lat, lon, STATION_SNAP_M)
+            .into_iter()
+            .filter(|(s, _)| {
+                let c = per_comp.entry(g.comp[s.a as usize]).or_insert(0);
+                *c += 1;
+                *c <= 2
+            })
+            .collect::<Vec<_>>()
+    };
+    let from = pick(a[0], a[1]);
+    let to = pick(b[0], b[1]);
     let straight = metres(a[1] * mx(), a[0] * MY, b[1] * mx(), b[0] * MY);
     let mut best: Option<(f64, Vec<(f64, f64)>)> = None;
     for (s, ds) in &from {
+        let sc = g.comp[s.a as usize];
         for (e, de) in &to {
+            if g.comp[e.a as usize] != sc {
+                continue;
+            }
             let limit = best.as_ref().map_or(straight * 2.5 + 5000.0, |b| b.0);
             if let Some((cost, pts)) = g.route(s, e, limit) {
                 let score = cost + ds + de;

@@ -4,12 +4,13 @@ import { api, type Fix, type MapStation, type RouteStop, type TrainInfo, type Tr
 import { Track } from "../lib/motion";
 import StationBoard from "./StationBoard";
 import BrandBadge from "./BrandBadge";
-import { brandOf, type Brand } from "../lib/brands";
+import { badgeBg, brandOf, logoUrl, textOn, type Brand } from "../lib/brands";
 
 type Position = Fix;
 type Station = MapStation;
 
-const MAX_AGE_MS = 10 * 60_000;   // drop trains silent for this long
+const MAX_AGE_MS = 10 * 60_000;   // drop silent passenger trains after this long
+const FREIGHT_MAX_AGE_MS = 60_000;// drop scheduled freight trains shortly after their run ends
 const STALE_MS = 2 * 60_000;      // fade trains silent for this long
 const TURN_MS = 350;              // how quickly a train turns to a new heading
 const FOLLOW_ZOOM = 11;
@@ -31,6 +32,8 @@ type TrainState = {
   // the marker's elements, looked up once (not per frame)
   el: HTMLElement;
   tm: HTMLElement;
+  logoEl: HTMLElement;
+  speedEl: HTMLElement;
   svg: SVGSVGElement;
   dirEl: SVGElement;
   nodirEl: SVGElement;
@@ -42,23 +45,47 @@ type TrainState = {
   p: Position;
 };
 
-type Row = { n: string; from: string; to: string; product: string; brand: Brand; speed: number | null; age: number };
+type TrafficFilter = "all" | "passenger" | "freight";
 
-// Top-down train: a lead car with a rounded nose and windscreen, coupled to a second car.
-// Drawn pointing up (north) and rotated to the direction of travel. Plain dot until we know the heading.
+type Row = {
+  n: string; from: string; to: string; product: string; brand: Brand;
+  speed: number | null; age: number; freight: boolean;
+  loco?: string; lengthM?: number; weightT?: number; maxSpeed?: number;
+};
+
+// Top-down train: passenger trains have a rounded nose and coach; freight trains have a boxy
+// locomotive and two coupled cargo wagons. Pointing up (north), rotated to heading.
 // The train number is part of the marker (not a Leaflet tooltip), so it moves with the
 // marker's transform: a tooltip is repositioned on every move, reading its size each time.
-const icon = (n: string) => L.divIcon({
+const icon = (n: string, freight: boolean) => L.divIcon({
   className: "", iconSize: [44, 44], iconAnchor: [22, 22],
-  html: `<div class="tm"><span class="halo"></span><span class="tlabel">${n.replace(/[^\w-]/g, "")}<i></i></span><svg viewBox="0 0 44 44">
-    <g class="dir">
-      <path class="body" d="M16.5 21 V9.5 C16.5 5 19 2.5 22 2.5 C25 2.5 27.5 5 27.5 9.5 V21 Q27.5 22.5 26 22.5 H18 Q16.5 22.5 16.5 21 Z"/>
-      <path class="glass" d="M18.6 8.6 C19.2 6 20.4 4.9 22 4.9 C23.6 4.9 24.8 6 25.4 8.6 Z"/>
-      <rect class="body" x="16.5" y="24" width="11" height="17.5" rx="1.6"/>
-      <path class="roof" d="M22 11.5 V20.5 M22 26 V39.5"/>
-    </g>
-    <circle class="body nodir" cx="22" cy="22" r="6.5"/></svg></div>`,
+  html: freight
+    ? `<div class="tm freight"><span class="halo"></span><span class="tlabel"><span class="tlogo"></span><b class="tnum">${n.replace(/[^\w-]/g, "")}</b><i></i></span><svg viewBox="0 0 44 44">
+        <g class="dir">
+          <rect class="body" x="16.5" y="3" width="11" height="12.5" rx="2"/>
+          <rect class="glass" x="18.3" y="4.8" width="7.4" height="2.6" rx="0.8"/>
+          <rect class="body" x="16.5" y="17.2" width="11" height="11" rx="1.2"/>
+          <path class="roof" d="M18.5 20.5 H25.5 M18.5 24.5 H25.5"/>
+          <rect class="body" x="16.5" y="29.9" width="11" height="11" rx="1.2"/>
+          <path class="roof" d="M18.5 33.2 H25.5 M18.5 37.2 H25.5"/>
+        </g>
+        <rect class="body nodir" x="16" y="16" width="12" height="12" rx="2.5"/></svg></div>`
+    : `<div class="tm"><span class="halo"></span><span class="tlabel"><span class="tlogo"></span><b class="tnum">${n.replace(/[^\w-]/g, "")}</b><i></i></span><svg viewBox="0 0 44 44">
+        <g class="dir">
+          <path class="body" d="M16.5 21 V9.5 C16.5 5 19 2.5 22 2.5 C25 2.5 27.5 5 27.5 9.5 V21 Q27.5 22.5 26 22.5 H18 Q16.5 22.5 16.5 21 Z"/>
+          <path class="glass" d="M18.6 8.6 C19.2 6 20.4 4.9 22 4.9 C23.6 4.9 24.8 6 25.4 8.6 Z"/>
+          <rect class="body" x="16.5" y="24" width="11" height="17.5" rx="1.6"/>
+          <path class="roof" d="M22 11.5 V20.5 M22 26 V39.5"/>
+        </g>
+        <circle class="body nodir" cx="22" cy="22" r="6.5"/></svg></div>`,
 });
+
+const freightSpecs = (r: Row) => [
+  r.loco,
+  r.lengthM ? `${r.lengthM} m` : null,
+  r.weightT ? `${r.weightT.toLocaleString("sv-SE")} ton` : null,
+  r.maxSpeed ? `max ${r.maxSpeed} km/h` : null,
+].filter(Boolean).join(" · ");
 
 const ROUTE_REFRESH_MS = 60_000;  // refresh the followed train's timetable (delays)
 const hhmm = (iso?: string | null) => (iso ? iso.slice(11, 16) : "");
@@ -84,7 +111,8 @@ export default function TrainMap() {
   const mapEl = useRef<HTMLDivElement>(null);
   const followedRef = useRef<string | null>(null);   // the selected train
   const centerRef = useRef(false);                     // keep the selected train in the middle
-  const brandRef = useRef<string | null>(null);   // brand key filter
+  const brandRef = useRef<string | null>(null);        // brand key filter
+  const trafficRef = useRef<TrafficFilter>("all");     // passenger / freight filter (both on by default)
   const ctl = useRef({   // map actions, for the React UI below
     follow: (_n: string) => {}, unfollow: () => {}, zoom: (_d: number) => {}, fitAll: () => {},
     fitRoute: () => {},
@@ -106,6 +134,7 @@ export default function TrainMap() {
   const [route, setRoute] = useState<TrainRoute | null>(null);
   const [board, setBoard] = useState<string | null>(null);
   const [brandKey, setBrandKey] = useState<string | null>(null);
+  const [traffic, setTraffic] = useState<TrafficFilter>("all");
   const [listOpen, setListOpen] = useState(false);
   const [q, setQ] = useState("");
 
@@ -150,14 +179,28 @@ export default function TrainMap() {
     let lastMoveEnd = 0;
     const cls = (t: TrainState | undefined, c: string, on: boolean) => t?.tm.classList.toggle(c, on);
 
-    // ----- operator filter -----
-    const brandFor = (n: string) => brandOf(info[n]?.product, info[n]?.owner);
-    // colour each train by company, and hide the ones the filter excludes
+    // ----- operator & traffic filter -----
+    const brandFor = (n: string, freight?: boolean) =>
+      brandOf(info[n]?.product ?? (freight ? "Godståg" : undefined), info[n]?.owner);
+    const matchesTraffic = (t: TrainState) =>
+      trafficRef.current === "all" || (trafficRef.current === "freight" ? t.p.freight : !t.p.freight);
+    // colour each train by company, attach its operator logo, and hide excluded ones
     const styleTrain = (n: string, t: TrainState) => {
-      const b = brandFor(n);
-      if (t.tm.dataset.brand !== b.key) { t.tm.dataset.brand = b.key; t.tm.style.setProperty("--brand", b.color); }
+      const b = brandFor(n, t.p.freight);
+      if (t.tm.dataset.brand !== b.key) {
+        t.tm.dataset.brand = b.key;
+        t.tm.style.setProperty("--brand", b.color);
+        const src = logoUrl(b);
+        const bg = badgeBg(b);
+        const light = textOn(bg) === "#14110a";
+        t.logoEl.className = `tlogo${src ? " has-logo" : ""}${light ? " light-bg" : ""}`;
+        t.logoEl.style.background = bg;
+        t.logoEl.style.color = textOn(bg);
+        t.logoEl.innerHTML = src ? `<img src="${src}" alt="" decoding="async" />` : escapeHtml(b.short);
+      }
       const want = brandRef.current;
-      const display = !want || b.key === want || n === followedRef.current ? "" : "none";
+      const visible = (matchesTraffic(t) && (!want || b.key === want)) || n === followedRef.current;
+      const display = visible ? "" : "none";
       if (t.el.style.display !== display) t.el.style.display = display;
       // with a train selected, the others step back so its route reads
       t.el.classList.toggle("dim", followedRef.current != null && n !== followedRef.current);
@@ -381,7 +424,7 @@ export default function TrainMap() {
     const fitAll = () => {
       unfollow();
       const shown = [...trains.entries()]
-        .filter(([n]) => !brandRef.current || brandFor(n).key === brandRef.current)
+        .filter(([n, t]) => matchesTraffic(t) && (!brandRef.current || brandFor(n, t.p.freight).key === brandRef.current))
         .map(([, t]) => t.marker);
       if (shown.length) map.flyToBounds(L.featureGroup(shown).getBounds().pad(0.12), { duration: 1 });
     };
@@ -399,23 +442,25 @@ export default function TrainMap() {
     map.on("zoomstart", () => { flying = true; });
     map.on("zoomend", () => { flying = false; });
 
-    // the number card next to each train (zoomed in) also shows its speed
+    // the number card next to each train (zoomed in, hovered, or followed) also shows its speed
     const labelSpeed = (t: TrainState) => {
-      const el = t.tm.querySelector<HTMLElement>(".tlabel i");
       const text = t.p.speed != null ? `${t.p.speed} km/h` : "";
-      if (el && el.textContent !== text) el.textContent = text;
+      if (t.speedEl.textContent !== text) t.speedEl.textContent = text;
     };
 
     // ----- positions -----
     const upsert = (p: Position) => {
-      if (Date.now() - p.ts > MAX_AGE_MS) return;
+      if (Date.now() - p.ts > (p.freight ? FREIGHT_MAX_AGE_MS : MAX_AGE_MS)) return;
       const ll: [number, number] = [p.lat, p.lon];
       const t = trains.get(p.n);
       if (!t) {
-        const marker = L.marker(ll, { icon: icon(p.n), keyboard: false }).addTo(map);
-        const el = marker.getElement()!, svg = el.querySelector("svg")!;
+        const marker = L.marker(ll, { icon: icon(p.n, p.freight), keyboard: false }).addTo(map);
+        const el = marker.getElement()!, tm = el.querySelector<HTMLElement>(".tm")!, svg = el.querySelector("svg")!;
         const state: TrainState = {
-          marker, el, tm: el.querySelector(".tm")!, svg,
+          marker, el, tm,
+          logoEl: tm.querySelector<HTMLElement>(".tlogo")!,
+          speedEl: tm.querySelector<HTMLElement>(".tlabel i")!,
+          svg,
           dirEl: svg.querySelector(".dir")!, nodirEl: svg.querySelector(".nodir")!, known: null, drawn: "",
           track: new Track(ll, p.ts, p.speed, p.ahead), angle: p.bearing ?? 0, target: p.bearing, p,
         };
@@ -485,18 +530,31 @@ export default function TrainMap() {
     const tick = setInterval(() => {
       const now = Date.now();
       for (const [n, t] of trains) {
-        if (now - t.p.ts > MAX_AGE_MS) {
+        if (now - t.p.ts > (t.p.freight ? FREIGHT_MAX_AGE_MS : MAX_AGE_MS)) {
           if (n === followedRef.current) unfollow();
           map.removeLayer(t.marker); trains.delete(n); continue;
         }
-        cls(t, "stale", now - t.p.ts > STALE_MS);
+        cls(t, "stale", !t.p.freight && now - t.p.ts > STALE_MS);
       }
       setLive(now - lastEvent < 30_000);
       setRows([...trains.values()]
-        .map(({ p }) => ({
-          n: p.n, from: info[p.n]?.from ?? "–", to: info[p.n]?.to ?? "–", product: info[p.n]?.product ?? "Tåg", brand: brandFor(p.n),
-          speed: p.speed, age: Math.round((now - p.ts) / 1000),
-        }))
+        .map(({ p }) => {
+          const inf = info[p.n];
+          return {
+            n: p.n,
+            from: inf?.from ?? "–",
+            to: inf?.to ?? "–",
+            product: inf?.product ?? (p.freight ? "Godståg" : "Tåg"),
+            brand: brandFor(p.n, p.freight),
+            speed: p.speed,
+            age: Math.round((now - p.ts) / 1000),
+            freight: p.freight,
+            loco: inf?.loco,
+            lengthM: inf?.lengthM,
+            weightT: inf?.weightT,
+            maxSpeed: inf?.maxSpeed,
+          };
+        })
         .sort((a, b) => Number(a.n) - Number(b.n)));
     }, 1000);
 
@@ -543,23 +601,37 @@ export default function TrainMap() {
     setBrandKey(k);
     ctl.current.applyFilter();
   };
+  const chooseTraffic = (t: TrafficFilter) => {
+    trafficRef.current = t;
+    setTraffic(t);
+    brandRef.current = null;
+    setBrandKey(null);
+    ctl.current.applyFilter();
+  };
+
+  const passengerCount = useMemo(() => rows.filter(r => !r.freight).length, [rows]);
+  const freightCount = rows.length - passengerCount;
+  const trafficRows = useMemo(
+    () => (traffic === "all" ? rows : rows.filter(r => (traffic === "freight" ? r.freight : !r.freight))),
+    [rows, traffic],
+  );
 
   // companies by number of trains running, for the filter chips (doubles as the colour legend)
   const brands = useMemo(() => {
     const count = new Map<string, { brand: Brand; n: number }>();
-    for (const r of rows) {
+    for (const r of trafficRows) {
       const c = count.get(r.brand.key);
       if (c) c.n++; else count.set(r.brand.key, { brand: r.brand, n: 1 });
     }
     return [...count.values()].sort((a, b) => b.n - a.n);
-  }, [rows]);
+  }, [trafficRows]);
   const activeBrand = brands.find(b => b.brand.key === brandKey)?.brand;
 
   const s = q.trim().toLowerCase();
   const visibleRows = useMemo(
-    () => rows.filter(r => (!brandKey || r.brand.key === brandKey)
-      && (!s || `${r.n} ${r.from} ${r.to} ${r.product} ${r.brand.name}`.toLowerCase().includes(s))),
-    [rows, brandKey, s],
+    () => trafficRows.filter(r => (!brandKey || r.brand.key === brandKey)
+      && (!s || `${r.n} ${r.from} ${r.to} ${r.product} ${r.brand.name} ${r.loco ?? ""}`.toLowerCase().includes(s))),
+    [trafficRows, brandKey, s],
   );
   const stationHits = useMemo(
     () => (s.length >= 2 ? stations.filter(st => st.name.toLowerCase().includes(s)).slice(0, 6) : []),
@@ -570,7 +642,14 @@ export default function TrainMap() {
   const nextStop = route?.number === followed
     ? route.stops.find(s => s.advertised && !s.passed && !s.canceled)
     : undefined;
-  const shownCount = brandKey ? rows.filter(r => r.brand.key === brandKey).length : rows.length;
+  const shownCount = brandKey ? trafficRows.filter(r => r.brand.key === brandKey).length : trafficRows.length;
+  const pillLabel = activeBrand
+    ? activeBrand.name
+    : traffic === "freight"
+      ? "godståg"
+      : traffic === "passenger"
+        ? "persontåg"
+        : "tåg live";
 
   return (
     <div
@@ -592,7 +671,7 @@ export default function TrainMap() {
           <span className={`dot${live ? " live" : ""}`} />
           <span className="count mono">{shownCount}</span>
           {activeBrand && <BrandBadge brand={activeBrand} size="sm" />}
-          <span className="state">{live ? (activeBrand ? activeBrand.name : "tåg live") : "ansluter…"}</span>
+          <span className="state">{live ? pillLabel : "ansluter…"}</span>
           <svg className="chev" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round"><path d="M4 6l4 4 4-4" /></svg>
         </button>
 
@@ -607,12 +686,23 @@ export default function TrainMap() {
                 <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round"><circle cx="7" cy="7" r="4.5" /><path d="M10.5 10.5L14 14" /></svg>
                 <input value={q} onChange={e => setQ(e.target.value)} placeholder="Sök tåg, station eller bolag" />
               </label>
+              <div className="seg seg-3" role="tablist" aria-label="Trafikslag">
+                <button role="tab" aria-selected={traffic === "all"} onClick={() => chooseTraffic("all")}>
+                  Alla <i>{rows.length}</i>
+                </button>
+                <button role="tab" aria-selected={traffic === "passenger"} onClick={() => chooseTraffic("passenger")}>
+                  Persontåg <i>{passengerCount}</i>
+                </button>
+                <button role="tab" aria-selected={traffic === "freight"} onClick={() => chooseTraffic("freight")}>
+                  Godståg <i>{freightCount}</i>
+                </button>
+              </div>
               <div className="chips" role="listbox" aria-label="Filtrera på tågbolag">
-                <button className={!brandKey ? "on" : ""} onClick={() => chooseBrand(null)}>Alla <i>{rows.length}</i></button>
+                <button className={!brandKey ? "on" : ""} onClick={() => chooseBrand(null)}>Alla <i>{trafficRows.length}</i></button>
                 {brands.map(({ brand: b, n }) => (
                   <button key={b.key} className={brandKey === b.key ? "on" : ""}
                     onClick={() => chooseBrand(brandKey === b.key ? null : b.key)}>
-                    <span className="swatch" style={{ background: b.color }} />{b.name} <i>{n}</i>
+                    <BrandBadge brand={b} size="xs" /><span>{b.name}</span> <i>{n}</i>
                   </button>
                 ))}
               </div>
@@ -640,7 +730,11 @@ export default function TrainMap() {
                     <span className="badge-pair"><BrandBadge brand={r.brand} /><span className="num mono">{r.n}</span></span>
                     <span className="route">
                       <b>{r.to}</b>
-                      <small>{r.product} · från {r.from}</small>
+                      <small>
+                        {r.freight
+                          ? `Godståg · från ${r.from}${r.loco ? ` · ${r.loco}` : ""}`
+                          : `${r.product} · från ${r.from}`}
+                      </small>
                     </span>
                     <span className="spd mono">{r.speed != null ? <>{r.speed}<i>km/h</i></> : "–"}</span>
                   </button>
@@ -677,16 +771,26 @@ export default function TrainMap() {
             Stäng
           </button>
           <div style={{ minWidth: 0 }}>
-            <div className="eyebrow"><BrandBadge brand={hud.brand} size="sm" /><span className="badge mono">{hud.n}</span>{hud.product}</div>
+            <div className="eyebrow">
+              <BrandBadge brand={hud.brand} size="md" />
+              <span className="badge mono">{hud.n}</span>
+              <span className="product">{hud.product}</span>
+              {hud.freight && <span className="sched-tag">Tågplan T27</span>}
+            </div>
             <div className="dest">{hud.to}</div>
             {nextStop ? (
               <div className="from">
                 nästa <b>{nextStop.name}</b> {stopTime(nextStop)}
                 {lateMin(nextStop) > 0 && <span className="late"> +{lateMin(nextStop)} min</span>}
-                {" "}· uppdaterad {ageText(hud.age)} sedan
+                {" "}· {hud.freight ? "enligt tidtabell" : `uppdaterad ${ageText(hud.age)} sedan`}
               </div>
             ) : (
-              <div className="from">från {hud.from} · uppdaterad {ageText(hud.age)} sedan</div>
+              <div className="from">
+                från {hud.from} · {hud.freight ? "enligt tidtabell" : `uppdaterad ${ageText(hud.age)} sedan`}
+              </div>
+            )}
+            {hud.freight && freightSpecs(hud) && (
+              <div className="specs mono">{freightSpecs(hud)}</div>
             )}
             <div className="hud-actions">
               {route?.number === followed && (

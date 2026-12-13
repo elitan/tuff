@@ -90,16 +90,26 @@ button { font: inherit; color: inherit; }
 .tm.followed .halo { background: var(--signal-soft); opacity: 1; transform: scale(1); animation: ping 2s var(--ease) infinite; }
 @keyframes ping { 0% { transform: scale(.7); opacity: 1; } 100% { transform: scale(2.2); opacity: 0; } }
 
-/* train number labels, only when zoomed in (part of the marker, so they move with it) */
+/* train number & operator logo labels: shown zoomed in, on hover, or when followed */
 .tm .tlabel {
   position: absolute; left: 36px; top: 50%; transform: translateY(-50%); white-space: nowrap; pointer-events: none;
-  background: var(--glass-strong); color: var(--ink); border: 1px solid var(--hair); border-radius: 6px;
-  box-shadow: 0 1px 3px rgba(0,0,0,.08); padding: 1px 6px; font: 600 11px/16px "Geist Mono Variable", monospace;
-  font-variant-numeric: tabular-nums; display: none;
+  background: var(--glass-strong); color: var(--ink); border: 1px solid var(--hair); border-radius: 7px;
+  box-shadow: 0 1px 3px rgba(0,0,0,.1); padding: 2px 6px 2px 3px; font: 600 11px/16px "Geist Mono Variable", monospace;
+  font-variant-numeric: tabular-nums; display: none; align-items: center; gap: 5px;
 }
-.labels .tm .tlabel { display: block; }
+.labels .tm .tlabel, .tm:hover .tlabel { display: inline-flex; }
+.leaflet-marker-icon:has(.tm:hover) { z-index: 1900 !important; }
+.tm .tlabel .tnum { font-weight: 600; }
 .tm .tlabel i { font-style: normal; font-weight: 500; color: var(--ink-2); }
-.tm .tlabel i:not(:empty)::before { content: " · "; color: var(--ink-3); }
+.tm .tlabel i:not(:empty)::before { content: "· "; color: var(--ink-3); }
+.tm .tlogo {
+  display: inline-flex; align-items: center; justify-content: center; flex: none;
+  height: 16px; width: 21px; padding: 2px 3px; border-radius: 4px; overflow: hidden;
+  font: 700 8.5px/1 "Geist Variable", sans-serif; letter-spacing: -0.02em;
+  box-shadow: inset 0 0 0 1px rgba(255,255,255,.16);
+}
+.tm .tlogo.light-bg { box-shadow: inset 0 0 0 1px rgba(14,17,22,.14); }
+.tm .tlogo img { width: 100%; height: 100%; object-fit: contain; display: block; }
 
 /* ───────── brand ───────── */
 .brand {
@@ -185,8 +195,9 @@ button { font: inherit; color: inherit; }
   animation: hud-in .35s var(--ease);
 }
 @keyframes hud-in { from { opacity: 0; transform: translate(-50%, 10px); } }
-.hud .eyebrow { display: flex; align-items: center; gap: 8px; font-size: 11.5px; color: var(--ink-2);
-                text-transform: uppercase; letter-spacing: .06em; font-weight: 550; }
+.hud .eyebrow { display: flex; align-items: center; gap: 7px; font-size: 11.5px; color: var(--ink-2);
+                text-transform: uppercase; letter-spacing: .06em; font-weight: 550; min-width: 0; }
+.hud .eyebrow .product { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .hud .eyebrow .badge { background: var(--signal); color: #1a1100; letter-spacing: -0.02em; text-transform: none; }
 .hud .dest { font-size: 18px; font-weight: 650; letter-spacing: -0.03em; margin-top: 6px;
              white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -231,9 +242,11 @@ button { font: inherit; color: inherit; }
 }
 
 /* ───────── nationwide: zoomed-out trains ───────── */
-.far .tm { transform: scale(.55); }
+.far .tm { transform: scale(.55); transition: transform .15s var(--ease); }
+.far .tm:hover { transform: scale(.85); }
+.far .tm:hover .tlabel { transform: translateY(-50%) scale(1.15); }
 .far .tm .halo { display: none; }
-.far .tm.followed .halo { display: block; }
+.far .tm.followed .halo, .far .tm:hover .halo { display: block; }
 
 /* ───────── stations ───────── */
 .leaflet-tooltip.stip {
@@ -274,6 +287,14 @@ button { font: inherit; color: inherit; }
 .hud-actions button:hover { border-color: var(--ink-3); }
 .hud .from b { color: var(--ink-2); font-weight: 600; }
 .hud .from .late { color: var(--late, #e5484d); font-weight: 600; }
+.hud .sched-tag {
+  font-size: 10px; font-weight: 600; letter-spacing: .02em; text-transform: none;
+  padding: 2px 6px; border-radius: 5px; background: var(--hover); color: var(--ink-2);
+}
+.hud .specs { font-size: 11.5px; color: var(--ink-2); margin-top: 3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.sheet-head .seg-3 { grid-template-columns: repeat(3, 1fr); margin-top: 8px; }
+.sheet-head .seg-3 button { height: 28px; font-size: 12px; }
+.sheet-head .seg-3 button i { font-style: normal; opacity: .55; margin-left: 2px; font-variant-numeric: tabular-nums; }
 
 /* ───────── operator chips & list groups ───────── */
 .chips {
@@ -282,10 +303,12 @@ button { font: inherit; color: inherit; }
 }
 .chips::-webkit-scrollbar { display: none; }
 .chips button {
-  flex: none; height: 28px; padding: 0 10px; border-radius: 999px; border: 1px solid var(--hair);
+  flex: none; display: inline-flex; align-items: center; gap: 5px; height: 28px; padding: 0 10px 0 6px;
+  border-radius: 999px; border: 1px solid var(--hair);
   background: none; font-size: 12.5px; font-weight: 550; color: var(--ink-2); cursor: pointer; white-space: nowrap;
   transition: background .15s, color .15s;
 }
+.chips button:first-child { padding-left: 10px; }
 .chips button:hover { background: var(--hover); color: var(--ink); }
 .chips button.on { background: var(--ink); color: var(--bg); border-color: var(--ink); }
 .chips button i { font-style: normal; opacity: .55; margin-left: 2px; font-variant-numeric: tabular-nums; }
@@ -334,7 +357,8 @@ button { font: inherit; color: inherit; }
 .bmain b { font-size: 15px; font-weight: 600; letter-spacing: -0.02em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .bmain small { font-size: 12px; color: var(--ink-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .bmain .via { color: var(--ink-2); }
-.bmain .meta { display: block; }
+.bmain .meta { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.bmain .meta-text { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .bmain .warn { color: var(--signal); font-weight: 600; }
 .bmain .bad { color: #e5484d; font-weight: 600; }
 .livedot { display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: var(--live); margin-right: 6px; vertical-align: 1px; }
@@ -362,20 +386,22 @@ button { font: inherit; color: inherit; }
 
 /* ───────── company badges ───────── */
 .brand-badge {
-  display: inline-flex; align-items: center; justify-content: center; flex: none;
-  height: 22px; min-width: 26px; padding: 0 5px; border-radius: 6px;
-  font: 700 11px/1 "Geist Variable", sans-serif; letter-spacing: -0.02em;
-  box-shadow: inset 0 0 0 1px rgba(255,255,255,.12);
+  display: inline-flex; align-items: center; justify-content: center; flex: none; overflow: hidden;
+  height: 22px; width: 30px; padding: 3px 4px; border-radius: 6px;
+  font: 700 10.5px/1 "Geist Variable", sans-serif; letter-spacing: -0.02em;
+  box-shadow: inset 0 0 0 1px rgba(255,255,255,.16);
 }
-.brand-badge.sm { height: 17px; min-width: 21px; padding: 0 4px; border-radius: 5px; font-size: 9.5px; }
-.brand-badge img { height: 70%; width: auto; display: block; }
-.badge-pair { display: inline-flex; align-items: center; gap: 6px; }
+.brand-badge.light-bg { box-shadow: inset 0 0 0 1px rgba(14,17,22,.14); }
+.brand-badge.xs { height: 17px; width: 22px; padding: 2px 3px; border-radius: 4.5px; font-size: 8.5px; }
+.brand-badge.sm { height: 18px; width: 24px; padding: 2px 3.5px; border-radius: 5px; font-size: 9px; }
+.brand-badge.lg { height: 26px; width: 36px; padding: 3.5px 5px; border-radius: 7px; font-size: 12px; }
+.brand-badge img { width: 100%; height: 100%; object-fit: contain; display: block; }
+.badge-pair { display: inline-flex; align-items: center; gap: 7px; }
 .badge-pair .num { font-size: 12px; font-weight: 600; color: var(--ink-2); }
-.bmain .meta .brand-badge { margin-right: 6px; vertical-align: 1px; }
 .hud .eyebrow .brand-badge { text-transform: none; }
 .pill .brand-badge { margin-left: -2px; }
-.chips .swatch { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; vertical-align: 0; }
-.chips button.on .swatch { box-shadow: 0 0 0 1.5px var(--bg); }
+.chips button.on .brand-badge { box-shadow: 0 0 0 1px rgba(255,255,255,.22); }
+.chips button.on .brand-badge.light-bg { box-shadow: 0 0 0 1px rgba(14,17,22,.14); }
 
 /* SJ's graphite disappears on the dark map: use a light silver there instead */
 @media (prefers-color-scheme: dark) {
@@ -424,8 +450,10 @@ button { font: inherit; color: inherit; }
 .hud-close svg { width: 12px; height: 12px; }
 .hud-close:hover { background: var(--glass-strong); }
 
-/* the selected train's number and speed card: always shown, in the route's blue */
-.tm.followed .tlabel { display: block; background: var(--rb); color: var(--rb-ink); border-color: var(--rb);
-  font-size: 12px; line-height: 18px; box-shadow: var(--shadow); }
+/* the selected train's number and speed card: always shown above the train so it doesn't collide with stop labels */
+.tm.followed .tlabel { display: inline-flex; left: 50%; top: -4px; transform: translate(-50%, -100%);
+  background: var(--rb); color: var(--rb-ink); border-color: var(--rb);
+  font-size: 12px; line-height: 18px; padding: 2.5px 7px 2.5px 3.5px; box-shadow: var(--shadow); }
 .tm.followed .tlabel i, .tm.followed .tlabel i::before { color: var(--rb-ink); }
-.far .tm.followed .tlabel { transform: translateY(-50%) scale(1.1); }
+.tm.followed .tlogo { height: 18px; width: 24px; border-radius: 4.5px; }
+.far .tm.followed .tlabel { transform: translate(-50%, -100%) scale(1.1); }

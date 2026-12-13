@@ -24,4 +24,8 @@ path: Array<[number, number]> | null,
  * The track ahead (~2 km, straight on at junctions), from this fix: [lat, lon] points.
  * None when the train isn't moving.
  */
-ahead: Array<[number, number]> | null, };
+ahead: Array<[number, number]> | null, 
+/**
+ * True for freight trains positioned from Trafikverket's published Tågplan 2027 (not live GPS).
+ */
+freight: boolean, };

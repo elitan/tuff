@@ -36,11 +36,16 @@ Trafikverket position stream ──▶ trains.follow_positions job ──▶ pos
   what's new; the map plays the routes back smoothly a few seconds behind real time.
 - **Trains and stations** are cached in SQLite: running trains (origin, destination, operator)
   are refreshed every 5 minutes, stations daily.
+- **Freight trains.** Trafikverket's open real-time API omits freight, so Tuff embeds Sweden's
+  published annual freight timetables (Tågplan 2027, built by `scripts/build-freight.mjs` into
+  `server/data/freight.json`) and interpolates active freight runs along `railway.json` with their
+  operator, locomotive, length and weight.
 - **Station boards** come live from Trafikverket when a board is open.
 
 ```
-server/src/features/trains/   procedures, jobs, SQL, the Trafikverket client, rail snapping
+server/src/features/trains/   procedures, jobs, SQL, the Trafikverket client, rail snapping, freight
 server/data/railway.json      Sweden's railway graph from OpenStreetMap (scripts/build-railway.mjs)
+server/data/freight.json      Scheduled freight trains from Trafikverket Tågplan 2027 (scripts/build-freight.mjs)
 web/app/components/           the map, station board and operator badges
 web/app/lib/                  smooth motion along the rails, operator colours
 ```

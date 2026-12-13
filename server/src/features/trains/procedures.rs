@@ -1,9 +1,12 @@
 //! RPC handlers for trains.
 
+use std::collections::HashSet;
+
 use chrono::{DateTime, Utc};
 use northstack::{Ctx, EnqueueOptions, ErrorCode, Job, RpcError, RpcResult};
 
 use super::db;
+use super::freight;
 use super::jobs::{self, FollowPositions, RefreshStations, RefreshTrains};
 use super::railway::rail_between;
 use super::types::*;
@@ -14,11 +17,14 @@ const WINDOW_MS: i64 = 10 * 60_000;
 /// Overlap between polls, so a fix stored while a poll was being answered isn't missed
 /// (the browser ignores fixes it already has).
 const OVERLAP_MS: i64 = 2_000;
+/// How often scheduled freight positions refresh (the browser glides smoothly along `ahead` in between).
+const FREIGHT_STEP_MS: i64 = 10_000;
 
 /// Fixes for the map: every train seen in the last 10 minutes, or only what's new since `since`.
 pub async fn positions(ctx: Ctx<AppState>, input: PositionsInput) -> RpcResult<Positions> {
     let state = &ctx.state;
-    let now = Utc::now().timestamp_millis();
+    let now_dt = Utc::now();
+    let now = now_dt.timestamp_millis();
     // Someone is watching: make sure the live feed is being followed (after a deploy, or when
     // the app wakes up from sleep, the next cron slot can be minutes away) and trains are fresh.
     let latest = db::latest_received(&state.db).await?;
@@ -28,7 +34,24 @@ pub async fn positions(ctx: Ctx<AppState>, input: PositionsInput) -> RpcResult<P
     ensure_trains(state, false).await?;
 
     let received_after = input.since.map_or(0, |s| s - OVERLAP_MS);
-    let (fixes, cursor) = db::fixes(&state.db, now - WINDOW_MS, received_after).await?;
+    let (mut fixes, mut cursor) = db::fixes(&state.db, now - WINDOW_MS, received_after).await?;
+
+    let want_freight = input
+        .since
+        .is_none_or(|s| s / FREIGHT_STEP_MS < now / FREIGHT_STEP_MS);
+    if want_freight {
+        let places = db::station_points(&state.db).await?;
+        if !places.is_empty() {
+            let skip = db::passenger_numbers(&state.db).await?;
+            let freight_fixes =
+                northstack::cpu::spawn(move || freight::fixes(&places, &skip, now_dt)).await?;
+            if !freight_fixes.is_empty() {
+                fixes.extend(freight_fixes);
+                cursor = cursor.max(now);
+            }
+        }
+    }
+
     Ok(Positions {
         fixes,
         cursor: cursor.max(input.since.unwrap_or(0)),
@@ -58,13 +81,24 @@ pub async fn route(ctx: Ctx<AppState>, input: RouteInput) -> RpcResult<TrainRout
         "invalid train number"
     );
     ensure_stations(&ctx.state).await?;
+    let places = db::station_points(&ctx.state.db).await?;
+    let now = Utc::now();
+    // Freight trains come from the embedded Tågplan 2027 timetable (no Trafikverket call needed).
+    if !db::has_train(&ctx.state.db, &number).await? && freight::has_run(&number, now) {
+        let num = number.clone();
+        let places_clone = places.clone();
+        if let Some(r) =
+            northstack::cpu::spawn(move || freight::route(&num, &places_clone, now)).await?
+        {
+            return Ok(r);
+        }
+    }
     let calls = ctx
         .state
         .trafikverket
         .calls(&number)
         .await
         .map_err(upstream)?;
-    let places = db::station_points(&ctx.state.db).await?;
     let stops: Vec<RouteStop> = calls
         .into_iter()
         .filter_map(|c| {
@@ -113,10 +147,16 @@ pub async fn route(ctx: Ctx<AppState>, input: RouteInput) -> RpcResult<TrainRout
     })
 }
 
-/// Advertised trains running now (origin, destination, operator).
+/// Trains running now (advertised passenger trains + scheduled Tågplan 2027 freight trains).
 pub async fn list(ctx: Ctx<AppState>, _input: ()) -> RpcResult<Vec<TrainInfo>> {
     ensure_trains(&ctx.state, true).await?;
-    Ok(db::trains(&ctx.state.db).await?)
+    let mut list = db::trains(&ctx.state.db).await?;
+    let names = db::station_names(&ctx.state.db).await?;
+    if !names.is_empty() {
+        let skip: HashSet<String> = list.iter().map(|t| t.number.clone()).collect();
+        list.extend(freight::infos(&names, &skip, Utc::now()));
+    }
+    Ok(list)
 }
 
 /// Passenger stations, for the map.

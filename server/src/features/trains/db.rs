@@ -1,6 +1,6 @@
 //! All SQL for trains: stations, running trains and live positions.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
 use sqlx::{SqliteExecutor, SqlitePool};
@@ -127,8 +127,29 @@ pub async fn trains(db: &SqlitePool) -> sqlx::Result<Vec<TrainInfo>> {
             to: r.to_name,
             product: r.product,
             owner: r.owner,
+            freight: false,
+            loco: None,
+            length_m: None,
+            weight_t: None,
+            max_speed: None,
         })
         .collect())
+}
+
+pub async fn passenger_numbers(db: &SqlitePool) -> sqlx::Result<HashSet<String>> {
+    let rows = sqlx::query_scalar!("SELECT number FROM trains")
+        .fetch_all(db)
+        .await?;
+    Ok(rows.into_iter().collect())
+}
+
+pub async fn has_train(db: &SqlitePool, number: &str) -> sqlx::Result<bool> {
+    Ok(
+        sqlx::query_scalar!("SELECT number FROM trains WHERE number = $1", number)
+            .fetch_optional(db)
+            .await?
+            .is_some(),
+    )
 }
 
 pub async fn replace_trains(db: &SqlitePool, list: &[TrainInfo]) -> sqlx::Result<()> {
@@ -248,6 +269,7 @@ pub async fn fixes(
             ts: r.ts,
             path: r.path.and_then(|p| serde_json::from_value(p).ok()),
             ahead: r.ahead.and_then(|p| serde_json::from_value(p).ok()),
+            freight: false,
         })
         .collect();
     Ok((fixes, cursor))

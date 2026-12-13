@@ -96,10 +96,12 @@ function Row({ r, dep, live, onFollow }: { r: BoardRow; dep: boolean; live: bool
           <b>{r.place}</b>
           {r.via.length > 0 && <small className="via">via {r.via.join(", ")}</small>}
           <small className="meta">
-            <BrandBadge product={r.product} size="sm" />
-            {live && <i className="livedot" />}
-            {r.bus ? "Buss · " : ""}{r.product} {r.train}
-            {status && <> · <span className={r.canceled ? "bad" : late ? "warn" : ""}>{status}</span></>}
+            <BrandBadge product={r.product} owner={r.owner} size="sm" />
+            <span className="meta-text">
+              {live && <i className="livedot" />}
+              {r.bus ? "Buss · " : ""}{r.product} {r.train}
+              {status && <> · <span className={r.canceled ? "bad" : late ? "warn" : ""}>{status}</span></>}
+            </span>
           </small>
           {r.notes.length > 0 && (
             <span className="notes">{r.notes.map(n => <span key={n} className="note">{n}</span>)}</span>

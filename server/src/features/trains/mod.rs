@@ -2,6 +2,7 @@
 //! background job and keeps positions, running trains and stations in SQLite.
 
 mod db;
+mod freight;
 mod jobs;
 mod procedures;
 mod railway;

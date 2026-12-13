@@ -6,6 +6,10 @@ export type BoardRow = { id: string,
  */
 train: string, product: string, 
 /**
+ * InformationOwner, e.g. "SJ", "Mälardalstrafik AB"
+ */
+owner: string, 
+/**
  * Timetable time, ISO.
  */
 time: string, 

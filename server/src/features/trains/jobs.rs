@@ -158,6 +158,7 @@ pub fn snap_all(mut raw: Vec<RawFix>, mut last: Last) -> (Vec<StoredFix>, Last) 
             ts: f.ts,
             path,
             ahead,
+            freight: false,
         };
         match index.get(&fix.n) {
             Some(&i) => {

@@ -152,6 +152,11 @@ impl Trafikverket {
                             }
                         }),
                     owner,
+                    freight: false,
+                    loco: None,
+                    length_m: None,
+                    weight_t: None,
+                    max_speed: None,
                 }
             });
         }
@@ -237,6 +242,10 @@ impl Trafikverket {
             } else {
                 (ordered(&a["FromLocation"]), ordered(&a["ViaFromLocation"]))
             };
+            let owner = a["InformationOwner"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
             let row = BoardRow {
                 id: a["ActivityId"].as_str().unwrap_or_default().to_string(),
                 train: a["AdvertisedTrainIdent"]
@@ -245,9 +254,9 @@ impl Trafikverket {
                     .to_string(),
                 product: a["ProductInformation"][0]["Description"]
                     .as_str()
-                    .or(a["InformationOwner"].as_str())
-                    .unwrap_or_default()
-                    .to_string(),
+                    .map(str::to_string)
+                    .unwrap_or_else(|| owner.clone()),
+                owner,
                 time: time.to_string(),
                 estimated: estimated.map(str::to_string),
                 actual: actual.map(str::to_string),

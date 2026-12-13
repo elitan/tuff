@@ -15,7 +15,7 @@ const MIRRORS = [
   "https://overpass.private.coffee/api/interpreter",
   "https://overpass.kumi.systems/api/interpreter",
 ];
-const SKIP_USAGE = new Set(["tourism", "industrial", "test", "military"]);
+const SKIP_USAGE = new Set(["tourism", "test", "military"]);
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 

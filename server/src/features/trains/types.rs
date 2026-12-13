@@ -3,18 +3,37 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-/// An advertised train running now.
+/// A train running now (advertised passenger train, or scheduled freight train from Tågplan 2027).
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct TrainInfo {
-    /// Advertised train number.
+    /// Train number (advertised passenger number or Tågplan freight TågId).
     pub number: String,
     pub from: String,
     pub to: String,
-    /// e.g. "SJ Snabbtåg", "SL Pendeltåg", "Mälartåg"
+    /// e.g. "SJ Snabbtåg", "SL Pendeltåg", "Godståg"
     pub product: String,
-    /// InformationOwner, e.g. "SJ", "Mälardalstrafik AB"
+    /// InformationOwner or freight operator, e.g. "SJ", "Green Cargo"
     pub owner: String,
+    /// True for freight trains positioned from Trafikverket's published Tågplan 2027 (not live GPS).
+    #[serde(default)]
+    pub freight: bool,
+    /// Locomotive / vehicle type from Tågplan (e.g. "IORE", "BR185").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub loco: Option<String>,
+    /// Planned train length in metres.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub length_m: Option<u32>,
+    /// Planned gross weight in tonnes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub weight_t: Option<u32>,
+    /// Maximum permitted speed (STH) in km/h.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub max_speed: Option<u16>,
 }
 
 /// A passenger station on the map.
@@ -55,6 +74,9 @@ pub struct Fix {
     /// The track ahead (~2 km, straight on at junctions), from this fix: [lat, lon] points.
     /// None when the train isn't moving.
     pub ahead: Option<Vec<[f64; 2]>>,
+    /// True for freight trains positioned from Trafikverket's published Tågplan 2027 (not live GPS).
+    #[serde(default)]
+    pub freight: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -79,6 +101,8 @@ pub struct BoardRow {
     /// Advertised train number.
     pub train: String,
     pub product: String,
+    /// InformationOwner, e.g. "SJ", "Mälardalstrafik AB"
+    pub owner: String,
     /// Timetable time, ISO.
     pub time: String,
     /// New expected time when late.
