@@ -6,10 +6,12 @@ mod freight;
 mod jobs;
 mod procedures;
 mod railway;
+mod share;
 mod speeds;
 mod trafikverket;
 pub mod types;
 
+pub use share::routes;
 pub use trafikverket::Trafikverket;
 
 use crate::AppState;

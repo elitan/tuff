@@ -342,6 +342,8 @@ h1, h2, p { margin: 0; }
 .eyebrow .badge { background: var(--rb); color: var(--rb-ink); letter-spacing: -0.02em; text-transform: none; }
 .eyebrow .brand-badge { text-transform: none; }
 .eyebrow .icon-btn { margin-left: auto; }
+.eyebrow-actions { margin-left: auto; display: inline-flex; align-items: center; gap: 6px; flex: none; }
+.eyebrow-actions .icon-btn { margin-left: 0; }
 .sched-tag {
   flex: none; font-size: 10px; font-weight: 600; letter-spacing: .02em; text-transform: none;
   padding: 2px 6px; border-radius: 5px; background: var(--hover); color: var(--ink-2); border: 1px dashed var(--ink-3);
@@ -387,7 +389,20 @@ h1, h2, p { margin: 0; }
 }
 .actions button:hover { border-color: var(--ink-3); }
 .actions button[aria-pressed="true"] { background: var(--rb); border-color: var(--rb); color: var(--rb-ink); }
-.link { margin-top: 12px; font-size: 11px; color: var(--ink-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.link {
+  display: block; width: 100%; margin-top: 12px; padding: 0; border: 0; background: none; text-align: left;
+  font-size: 11px; color: var(--ink-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  cursor: pointer; transition: color .15s;
+}
+.link:hover { color: var(--ink); text-decoration: underline; }
+
+/* ───────── disruption card ───────── */
+.disruption-kind { color: var(--late); font-weight: 700; }
+.disruption-detail { display: flex; flex-direction: column; gap: 10px; }
+.disruption-time { margin: 0; font-size: 12.5px; color: var(--ink-2); }
+.disruption-time b { color: var(--ink); font-weight: 600; }
+.disruption-head { margin: 0; font-size: 14px; font-weight: 600; line-height: 1.4; color: var(--ink); }
+.disruption-desc { margin: 0; font-size: 13px; line-height: 1.5; color: var(--ink-2); white-space: pre-line; }
 
 /* the run, stop by stop */
 .timeline { list-style: none; margin: 14px -6px 0; padding: 0; }

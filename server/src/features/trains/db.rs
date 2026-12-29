@@ -153,6 +153,28 @@ pub async fn has_train(db: &SqlitePool, number: &str) -> sqlx::Result<bool> {
     )
 }
 
+pub async fn train(db: &SqlitePool, number: &str) -> sqlx::Result<Option<TrainInfo>> {
+    let row = sqlx::query!(
+        "SELECT number, from_name, to_name, product, owner, delay_min FROM trains WHERE number = $1",
+        number
+    )
+    .fetch_optional(db)
+    .await?;
+    Ok(row.map(|r| TrainInfo {
+        number: r.number,
+        from: r.from_name,
+        to: r.to_name,
+        product: r.product,
+        owner: r.owner,
+        freight: false,
+        loco: None,
+        length_m: None,
+        weight_t: None,
+        max_speed: None,
+        delay_min: r.delay_min.map(|d| d as i32),
+    }))
+}
+
 pub async fn replace_trains(db: &SqlitePool, list: &[TrainInfo]) -> sqlx::Result<()> {
     let mut tx = northstack::db::begin(db).await?;
     sqlx::query!("DELETE FROM trains").execute(&mut *tx).await?;
@@ -198,6 +220,28 @@ pub async fn disruptions(db: &SqlitePool) -> sqlx::Result<Vec<Disruption>> {
             lines: serde_json::from_value(r.lines).unwrap_or_default(),
         })
         .collect())
+}
+
+pub async fn disruption(db: &SqlitePool, id: &str) -> sqlx::Result<Option<Disruption>> {
+    let row = sqlx::query!(
+        "SELECT id, reason, header, description, place, started_at, ends_at, lat, lon, lines
+         FROM disruptions WHERE id = $1",
+        id
+    )
+    .fetch_optional(db)
+    .await?;
+    Ok(row.map(|r| Disruption {
+        id: r.id,
+        reason: r.reason,
+        header: r.header,
+        description: r.description,
+        place: r.place,
+        started_at: r.started_at.to_rfc3339(),
+        ends_at: r.ends_at.map(|t| t.to_rfc3339()),
+        lat: r.lat,
+        lon: r.lon,
+        lines: serde_json::from_value(r.lines).unwrap_or_default(),
+    }))
 }
 
 /// A disruption ready to store, with its times as times (the API type has them as text).

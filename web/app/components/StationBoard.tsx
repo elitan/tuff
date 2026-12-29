@@ -11,18 +11,20 @@ const minutesUntil = (iso: string) => Math.round((Date.parse(iso) - Date.now()) 
 type Props = {
   sig: string;
   name?: string;                      // known from the map before the board has loaded
+  tab: "departures" | "arrivals";
   liveTrains: Set<string>;            // trains on the map right now
   away?: number | null;               // metres from the user, when they've shared where they are
   nearest?: boolean;                  // ...and this is the station closest to them
+  shareUrl: string;                   // clean direct link for this station
+  onTab: (tab: "departures" | "arrivals") => void;
   onTrain: (train: string) => void;
   onShare: () => void;
   onClose: () => void;
 };
 
-export default function StationBoard({ sig, name, liveTrains, away, nearest, onTrain, onShare, onClose }: Props) {
+export default function StationBoard({ sig, name, tab, liveTrains, away, nearest, shareUrl, onTab, onTrain, onShare, onClose }: Props) {
   const [board, setBoard] = useState<Board | null>(null);
   const [error, setError] = useState(false);
-  const [tab, setTab] = useState<"departures" | "arrivals">("departures");
   const [, setNow] = useState(0);     // re-render every 15 s for countdowns
 
   useEffect(() => {
@@ -47,14 +49,22 @@ export default function StationBoard({ sig, name, liveTrains, away, nearest, onT
       <header className="card-head board-head" data-grab>
         <div className="eyebrow">
           <span>{nearest ? "Närmaste station" : "Station"}{away != null && <> · {km(away)} bort</>}</span>
-          <button className="icon-btn" aria-label="Stäng" onClick={onClose}>
-            <svg viewBox="0 0 14 14" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round"><path d="M3.5 3.5l7 7M10.5 3.5l-7 7" /></svg>
-          </button>
+          <span className="eyebrow-actions">
+            <button className="icon-btn" aria-label="Dela länk" title="Kopiera direktlänk" onClick={onShare}>
+              <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
+                <path d="M10.5 3.5h2a1.5 1.5 0 0 1 1.5 1.5v7a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 12V5a1.5 1.5 0 0 1 1.5-1.5h2" />
+                <path d="M8 9.5V2M5.5 4.5L8 2l2.5 2.5" />
+              </svg>
+            </button>
+            <button className="icon-btn" aria-label="Stäng" onClick={onClose}>
+              <svg viewBox="0 0 14 14" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round"><path d="M3.5 3.5l7 7M10.5 3.5l-7 7" /></svg>
+            </button>
+          </span>
         </div>
         <h2 className="dest">{board?.station.name ?? name ?? sig}</h2>
         <div className="seg" role="tablist">
-          <button role="tab" aria-selected={tab === "departures"} onClick={() => setTab("departures")}>Avgångar</button>
-          <button role="tab" aria-selected={tab === "arrivals"} onClick={() => setTab("arrivals")}>Ankomster</button>
+          <button role="tab" aria-selected={tab === "departures"} onClick={() => onTab("departures")}>Avgångar</button>
+          <button role="tab" aria-selected={tab === "arrivals"} onClick={() => onTab("arrivals")}>Ankomster</button>
         </div>
       </header>
 
@@ -70,7 +80,9 @@ export default function StationBoard({ sig, name, liveTrains, away, nearest, onT
         <div className="actions">
           <button onClick={onShare}>Dela station</button>
         </div>
-        <p className="link mono">{location.host}/station/{sig}</p>
+        <button type="button" className="link mono" onClick={onShare} title="Kopiera direktlänk">
+          {shareUrl}
+        </button>
       </div>
     </>
   );

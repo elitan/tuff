@@ -50,3 +50,35 @@ async fn positions_start_empty_and_return_a_cursor() {
     assert!(next.fixes.is_empty());
     assert_eq!(next.cursor, out.cursor);
 }
+
+#[tokio::test]
+async fn direct_links_render_dynamic_meta_tags() {
+    const SAMPLE: &str = concat!(
+        "<!doctype html><html><head>",
+        "<title>Tuff — Sveriges tåg live</title>",
+        "<meta name=\"description\" content=\"Default\" />",
+        "<meta property=\"og:title\" content=\"Tuff — Sveriges tåg live\" />",
+        "<meta property=\"og:description\" content=\"Default\" />",
+        "</head><body></body></html>",
+    );
+    let db = northstack::testing::db(&MIGRATOR).await;
+    let router = server::features::trains::routes(|| Some(SAMPLE.as_bytes().to_vec()))
+        .with_state(AppState::new(db.pool()));
+    let client = Client::new(router);
+
+    let (status, body) = client.get("/tag/538").await;
+    assert_eq!(status, 200);
+    let html = String::from_utf8(body).unwrap();
+    assert!(html.contains("<title>Tåg 538 · Tuff</title>"));
+    assert!(html.contains("<meta property=\"og:title\" content=\"Tåg 538 · Tuff\" />"));
+
+    let (status, body) = client.get("/station/Cst").await;
+    assert_eq!(status, 200);
+    let html = String::from_utf8(body).unwrap();
+    assert!(html.contains("<title>Station Cst · Tuff</title>"));
+
+    let (status, body) = client.get("/storning/O261229-001").await;
+    assert_eq!(status, 200);
+    let html = String::from_utf8(body).unwrap();
+    assert!(html.contains("<title>Störning · Tuff</title>"));
+}

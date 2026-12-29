@@ -23,6 +23,9 @@ pub fn build() -> App<AppState> {
     App::new()
         .migrations(&MIGRATOR)
         .frontend::<Assets>()
+        .routes(features::trains::routes(|| {
+            Assets::get("index.html").map(|f| f.data.into_owned())
+        }))
         .rpc(features::trains::rpc())
         .jobs(features::trains::jobs())
         .cron(features::trains::cron())

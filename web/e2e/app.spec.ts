@@ -12,23 +12,65 @@ test("map loads without errors", async ({ page }) => {
   expect(errors).toEqual([]);
 });
 
-test("a train has its own URL", async ({ page }) => {
-  await page.goto("/tag/538");
+async function mockClipboard(page: import("@playwright/test").Page) {
+  await page.addInitScript(() => {
+    (window as unknown as { __copied: string[] }).__copied = [];
+    Object.defineProperty(navigator, "clipboard", {
+      value: {
+        writeText: async (text: string) => {
+          (window as unknown as { __copied: string[] }).__copied.push(text);
+        },
+      },
+      configurable: true,
+    });
+  });
+}
+
+test("a train has its own URL and shareable direct link", async ({ page }) => {
+  await mockClipboard(page);
+  await page.goto("/tag/538?visa=gods");
   await expect(page).toHaveTitle(/Tåg 538/);
   const card = page.getByRole("region", { name: "Tåg 538" });
   await expect(card).toBeVisible();
+  // sharing copies a clean direct link without unrelated list filters
+  await card.getByRole("button", { name: "Dela länk" }).first().click();
+  await expect(page.getByRole("status")).toHaveText("Länken är kopierad");
+  const copied = await page.evaluate(() => (window as unknown as { __copied: string[] }).__copied);
+  expect(copied.map(u => new URL(u).pathname + new URL(u).search)).toEqual(["/tag/538"]);
   // closing it goes back to the map, which stays where it was
   await card.getByRole("button", { name: "Stäng" }).click();
-  await expect(page).toHaveURL("/");
+  await expect(page).toHaveURL("/?visa=gods");
   await expect(page.getByRole("application", { name: "Karta" })).toBeVisible();
 });
 
-test("a station has its own URL", async ({ page }) => {
-  await page.goto("/station/Cst");
+test("a station has its own URL, tab state and direct link", async ({ page }) => {
+  await mockClipboard(page);
+  await page.goto("/station/Cst?visa=gods&tab=ankomster");
   const board = page.getByRole("region", { name: /^Station/ });
-  await expect(board.getByRole("tab", { name: "Avgångar" })).toHaveAttribute("aria-selected", "true");
+  await expect(board.getByRole("tab", { name: "Ankomster" })).toHaveAttribute("aria-selected", "true");
+  // sharing keeps the selected tab (?tab=ankomster) and strips list filters (?visa=gods)
+  await board.getByRole("button", { name: "Dela länk" }).click();
+  await expect(page.getByRole("status")).toHaveText("Länken är kopierad");
+  const copied = await page.evaluate(() => (window as unknown as { __copied: string[] }).__copied);
+  expect(copied.map(u => new URL(u).pathname + new URL(u).search)).toEqual(["/station/Cst?tab=ankomster"]);
+  await board.getByRole("tab", { name: "Avgångar" }).click();
+  await expect(page).toHaveURL("/station/Cst?visa=gods");
   await page.keyboard.press("Escape");
-  await expect(page).toHaveURL("/");
+  await expect(page).toHaveURL("/?visa=gods");
+});
+
+test("a disruption has its own URL and direct link", async ({ page }) => {
+  await mockClipboard(page);
+  await page.goto("/storning/O261229-001?visa=gods");
+  await expect(page).toHaveTitle(/Störning/);
+  const card = page.getByRole("region", { name: /^Störning/ });
+  await expect(card).toBeVisible();
+  await card.getByRole("button", { name: "Dela länk" }).first().click();
+  await expect(page.getByRole("status")).toHaveText("Länken är kopierad");
+  const copied = await page.evaluate(() => (window as unknown as { __copied: string[] }).__copied);
+  expect(copied.map(u => new URL(u).pathname + new URL(u).search)).toEqual(["/storning/O261229-001"]);
+  await page.keyboard.press("Escape");
+  await expect(page).toHaveURL("/?visa=gods");
 });
 
 test("filters and sorting live in the URL", async ({ page }) => {

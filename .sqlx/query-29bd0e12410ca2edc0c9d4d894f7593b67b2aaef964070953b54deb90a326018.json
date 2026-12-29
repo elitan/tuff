@@ -1,0 +1,86 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT number, from_name, to_name, product, owner, delay_min FROM trains WHERE number = $1",
+  "describe": {
+    "columns": [
+      {
+        "name": "number",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trains",
+            "name": "number"
+          }
+        }
+      },
+      {
+        "name": "from_name",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trains",
+            "name": "from_name"
+          }
+        }
+      },
+      {
+        "name": "to_name",
+        "ordinal": 2,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trains",
+            "name": "to_name"
+          }
+        }
+      },
+      {
+        "name": "product",
+        "ordinal": 3,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trains",
+            "name": "product"
+          }
+        }
+      },
+      {
+        "name": "owner",
+        "ordinal": 4,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trains",
+            "name": "owner"
+          }
+        }
+      },
+      {
+        "name": "delay_min",
+        "ordinal": 5,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "trains",
+            "name": "delay_min"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      true
+    ]
+  },
+  "hash": "29bd0e12410ca2edc0c9d4d894f7593b67b2aaef964070953b54deb90a326018"
+}

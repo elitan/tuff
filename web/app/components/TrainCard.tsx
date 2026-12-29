@@ -16,6 +16,7 @@ type Props = {
   centered: boolean;
   driver: boolean;
   boards: Set<string>;        // stations that have a board
+  shareUrl: string;           // clean direct link for this train
   onCenter: () => void;
   onDriver: () => void;
   onFit: () => void;
@@ -67,9 +68,17 @@ export default function TrainCard(p: Props) {
           <span className="badge mono">{number}</span>
           <span className="product">{product}</span>
           {freight && <span className="sched-tag" title="Läget räknas ur Trafikverkets tågplan, inte GPS">Tågplan T27</span>}
-          <button className="icon-btn" aria-label="Stäng" onClick={p.onClose}>
-            <svg viewBox="0 0 14 14" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round"><path d="M3.5 3.5l7 7M10.5 3.5l-7 7" /></svg>
-          </button>
+          <span className="eyebrow-actions">
+            <button className="icon-btn" aria-label="Dela länk" title="Kopiera direktlänk" onClick={p.onShare}>
+              <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
+                <path d="M10.5 3.5h2a1.5 1.5 0 0 1 1.5 1.5v7a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 12V5a1.5 1.5 0 0 1 1.5-1.5h2" />
+                <path d="M8 9.5V2M5.5 4.5L8 2l2.5 2.5" />
+              </svg>
+            </button>
+            <button className="icon-btn" aria-label="Stäng" onClick={p.onClose}>
+              <svg viewBox="0 0 14 14" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round"><path d="M3.5 3.5l7 7M10.5 3.5l-7 7" /></svg>
+            </button>
+          </span>
         </div>
         <h2 className="dest">{to ?? `Tåg ${number}`}</h2>
         <p className="status">
@@ -156,7 +165,9 @@ export default function TrainCard(p: Props) {
           </ol>
         )}
         {p.failed && !route && <p className="empty">Tåget har ingen tidtabell idag, eller så svarar inte Trafikverket.</p>}
-        <p className="link mono">{location.host}/tag/{number}</p>
+        <button type="button" className="link mono" onClick={p.onShare} title="Kopiera direktlänk">
+          {p.shareUrl}
+        </button>
       </div>
       </div>
     </>

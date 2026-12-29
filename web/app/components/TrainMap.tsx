@@ -18,6 +18,7 @@ import { isDark, nextTheme, onTheme, setTheme, useTheme, type Theme } from "../l
 import { trainEl, type TrainEl } from "../lib/trainIcon";
 import BrandBadge from "./BrandBadge";
 import Chips from "./Chips";
+import DisruptionCard from "./DisruptionCard";
 import Sheet, { isPhone, sheetHeights, useViewport, type Snap } from "./Sheet";
 import StationBoard from "./StationBoard";
 import TrainCard from "./TrainCard";
@@ -65,14 +66,40 @@ const lineOf = (pts: LatLon[], properties: Record<string, string>): Feature =>
 const pointOf = (lat: number, lon: number, properties: Record<string, string>): Feature =>
   ({ type: "Feature", properties, geometry: { type: "Point", coordinates: [lon, lat] } });
 
-/** Go to a path, keeping the filters and sorting that are in the URL. */
-const go = (path: string) => navigate(path + location.search);
+/** Go to a path, keeping list filters and sorting in the URL (dropping per-selection params). */
+const go = (path: string) => {
+  const p = new URLSearchParams(location.search);
+  p.delete("tab");
+  p.delete("vy");
+  const s = p.toString();
+  navigate(path + (s ? `?${s}` : ""));
+};
 const setParams = (changes: Record<string, string | null>) => {
   const p = new URLSearchParams(location.search);
   for (const [k, v] of Object.entries(changes)) if (v) p.set(k, v); else p.delete(k);
   const s = p.toString();
   navigate(location.pathname + (s ? `?${s}` : ""), { replace: true });
 };
+
+/** Copy text to the clipboard, falling back to a hidden textarea on non-HTTPS origins. */
+async function copyText(text: string): Promise<boolean> {
+  if (navigator.clipboard?.writeText) {
+    try { await navigator.clipboard.writeText(text); return true; } catch { /* fall through */ }
+  }
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "");
+    ta.style.cssText = "position:fixed;left:-9999px;opacity:0";
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand("copy");
+    ta.remove();
+    return ok;
+  } catch {
+    return false;
+  }
+}
 
 const THEME: Record<Theme, { name: string; toast: string }> = {
   system: { name: "följer systemet", toast: "Temat följer systemet" },
@@ -82,21 +109,23 @@ const THEME: Record<Theme, { name: string; toast: string }> = {
 
 const NOOP_CTL = {
   select: (_n: string | null) => {}, recenter: () => {}, station: (_sig: string | null) => {},
+  disruption: (_id: string | null) => {}, focusDisruption: () => {},
   applyFilter: () => {}, zoom: (_d: number) => {}, fitAll: () => {}, fitRoute: () => {},
   driver: (_on: boolean) => {}, north: () => {}, locate: (_at: LatLon) => {},
   insets: () => {}, showDisruptions: () => {},
 };
 
-export default function TrainMap({ train, station }: { train?: string; station?: string }) {
+export default function TrainMap({ train, station, disruption }: { train?: string; station?: string; disruption?: string }) {
   const mapEl = useRef<HTMLDivElement>(null);
   const searchEl = useRef<HTMLInputElement>(null);
   const followedRef = useRef<string | null>(null);   // the selected train
   const centerRef = useRef(false);                   // keep the selected train in the middle
   const driverRef = useRef(false);                   // ...seen from the driver's seat
+  const wantDriverRef = useRef(false);               // ?vy=forare requested in the URL
   const filterRef = useRef<Filter>({ traffic: "all", brand: null, lateOnly: false });
   const insetsRef = useRef<PaddingOptions>({ top: 0, bottom: 0, left: 0, right: 0 });
   const ctl = useRef(NOOP_CTL);                      // map actions, for the React UI below
-  const act = useRef({ train: (_n: string) => {}, station: (_sig: string) => {} });   // ...and the other way
+  const act = useRef({ train: (_n: string) => {}, station: (_sig: string) => {}, disruption: (_id: string) => {} });   // ...and the other way
 
   const [live, setLive] = useState(false);
   const [broken, setBroken] = useState(false);
@@ -111,7 +140,8 @@ export default function TrainMap({ train, station }: { train?: string; station?:
   const [tilted, setTilted] = useState(false);
   const [centre, setCentre] = useState<LatLon>([62.5, 16]);
   const [me, setMe] = useState<LatLon | null>(null);
-  const [disruptions, setDisruptions] = useState(0);
+  const [disruptionList, setDisruptionList] = useState<Disruption[]>([]);
+  const [disruptionsLoaded, setDisruptionsLoaded] = useState(false);
   const [q, setQ] = useState("");
   const [active, setActive] = useState(0);
   const [listSnap, setListSnap] = useState<Snap>("peek");
@@ -119,12 +149,14 @@ export default function TrainMap({ train, station }: { train?: string; station?:
   const [toast, setToast] = useState<string | null>(null);
   const theme = useTheme();
 
-  // filters and sorting, from the URL
+  // filters, sorting and view modes, from the URL
   const sp = useSearchParams();
   const traffic: Traffic = sp.get("visa") === "gods" ? "freight" : sp.get("visa") === "person" ? "passenger" : "all";
   const brandKey = sp.get("bolag");
   const sort: Sort = sp.get("sort") === "snabbast" ? "fast" : sp.get("sort") === "sena" ? "late" : "near";
   const lateOnly = sp.get("sena") === "1";
+  const stationTab: "departures" | "arrivals" = sp.get("tab") === "ankomster" ? "arrivals" : "departures";
+  const urlDriver = !!train && sp.get("vy") === "forare";
 
   useEffect(() => {
     // a fresh map starts with nothing selected (React mounts twice in development)
@@ -325,7 +357,6 @@ export default function TrainMap({ train, station }: { train?: string; station?:
       stationSig = sig;
       const s = sig ? stationList.find(x => x.sig === sig) : undefined;
       put("picked", fc(s ? [pointOf(s.lat, s.lon, {})] : []));
-      if (sig) popup.remove();
       if (s) {
         map.flyTo({
           center: [s.lon, s.lat], zoom: Math.max(map.getZoom(), STATION_ZOOM),
@@ -342,41 +373,57 @@ export default function TrainMap({ train, station }: { train?: string; station?:
     }).catch(e => console.warn("stations:", e));
 
     // ----- disruptions -----
-    let disruptionList: Disruption[] = [];
+    let disruptionItems: Disruption[] = [], disruptionId: string | null = null, disruptionFocused = false;
+    const focusDisruptionItem = (d: Disruption) => {
+      wantFly = false;
+      setCenter(false);
+      leaveDriver();
+      const b = new LngLatBounds();
+      for (const line of d.lines) for (const pt of line) b.extend(lngLat(pt as LatLon));
+      if (!b.isEmpty()) {
+        b.extend([d.lon, d.lat]);
+        fit(b, { padding: 64, maxZoom: STATION_ZOOM });
+      } else {
+        map.flyTo({
+          center: [d.lon, d.lat], zoom: Math.max(map.getZoom(), STATION_ZOOM),
+          pitch: 0, bearing: 0, padding: pad(), duration: 1000,
+        });
+      }
+    };
+    const openDisruption = (id: string | null) => {
+      disruptionId = id;
+      disruptionFocused = false;
+      const d = id ? disruptionItems.find(x => x.id === id) : undefined;
+      if (d) { disruptionFocused = true; focusDisruptionItem(d); }
+    };
     const loadDisruptions = () =>
       api.trains.disruptions.call(null).then(list => {
         if (stopped) return;
-        disruptionList = list;
-        setDisruptions(list.length);
+        disruptionItems = list;
+        setDisruptionList(list);
+        setDisruptionsLoaded(true);
         put("disruptions", fc(list.flatMap(d => [
           ...d.lines.map(l => lineOf(l as LatLon[], { id: d.id })),
           pointOf(d.lat, d.lon, { id: d.id, reason: d.reason }),
         ])));
-      }).catch(e => console.warn("disruptions:", e));
+        if (disruptionId && !disruptionFocused) {
+          const d = list.find(x => x.id === disruptionId);
+          if (d) { disruptionFocused = true; focusDisruptionItem(d); }
+        }
+      }).catch(e => {
+        console.warn("disruptions:", e);
+        if (!stopped) setDisruptionsLoaded(true);
+      });
     loadDisruptions();
     const disruptionTimer = setInterval(loadDisruptions, DISRUPTIONS_REFRESH_MS);
-    const popup = new Popup({ className: "dpop", closeButton: false, maxWidth: "300px", offset: 14 });
-    const showDisruption = (id: string) => {
-      const d = disruptionList.find(x => x.id === id);
-      if (!d) return;
-      const el = document.createElement("div");
-      const add = (tag: string, cls: string, text: string) => {
-        const n = document.createElement(tag);
-        n.className = cls; n.textContent = text;
-        el.appendChild(n);
-      };
-      add("small", "kind", "Störning");
-      add("b", "", d.reason);
-      add("span", "place", d.place);
-      if (d.header) add("p", "head", d.header);
-      if (d.description && d.description !== d.header) add("p", "", d.description.length > 280 ? `${d.description.slice(0, 280)}…` : d.description);
-      add("small", "", `Sedan ${hhmm(d.startedAt)}${d.endsAt ? ` · beräknas klart ${hhmm(d.endsAt)}` : ""}`);
-      popup.setLngLat([d.lon, d.lat]).setDOMContent(el).addTo(map);
-    };
     const showDisruptions = () => {
-      if (!disruptionList.length) return;
+      if (!disruptionItems.length) return;
+      if (disruptionItems.length === 1) {
+        act.current.disruption(disruptionItems[0].id);
+        return;
+      }
       const b = new LngLatBounds();
-      for (const d of disruptionList) b.extend([d.lon, d.lat]);
+      for (const d of disruptionItems) b.extend([d.lon, d.lat]);
       wantFly = false;
       setCenter(false);
       leaveDriver();
@@ -393,7 +440,7 @@ export default function TrainMap({ train, station }: { train?: string; station?:
       const hit = CLICKABLE.map(id => hits.find(f => f.layer.id === id)).find(Boolean);
       if (!hit) return;
       if (hit.layer.id === "stations") act.current.station(String(hit.properties.sig));
-      else showDisruption(String(hit.properties.id));
+      else act.current.disruption(String(hit.properties.id));
     });
     const tip = new Popup({ className: "stip", closeButton: false, closeOnClick: false, offset: 10 });
     map.on("mousemove", "stations", e => {
@@ -557,6 +604,7 @@ export default function TrainMap({ train, station }: { train?: string; station?:
       if (!driverRef.current) return false;
       driverRef.current = false;
       setDriver(false);
+      if (new URLSearchParams(location.search).has("vy")) setParams({ vy: null });
       return true;
     };
     const setDriverView = (on: boolean) => {
@@ -595,12 +643,14 @@ export default function TrainMap({ train, station }: { train?: string; station?:
       applyFilter();
       dimStations();
       const t = n ? trains.get(n) : undefined;
-      if (n) popup.remove();
       if (level && !t) map.easeTo({ pitch: 0, bearing: 0, padding: pad(), duration: 600 });
       if (!n) { setCenter(false); wantFly = false; clearRoute(); return; }
       showRoute(n);
       mark(t, true);
-      if (t) focus(t, level); else { setCenter(false); wantFly = true; }
+      if (t) {
+        if (wantDriverRef.current) setDriverView(true);
+        else focus(t, level);
+      } else { setCenter(false); wantFly = true; }
     };
     const fitAll = () => {
       const b = new LngLatBounds();
@@ -631,6 +681,11 @@ export default function TrainMap({ train, station }: { train?: string; station?:
       select, fitAll, fitRoute, applyFilter, locate, showDisruptions,
       recenter: () => { const t = trains.get(followedRef.current ?? ""); if (t) focus(t); else fitRoute(); },
       station: openStation,
+      disruption: openDisruption,
+      focusDisruption: () => {
+        const d = disruptionId ? disruptionItems.find(x => x.id === disruptionId) : undefined;
+        if (d) focusDisruptionItem(d);
+      },
       zoom: d => (d > 0 ? map.zoomIn() : map.zoomOut()),
       driver: setDriverView,
       north: () => { leaveDriver(); map.easeTo({ bearing: 0, pitch: 0, padding: pad(), duration: 600 }); },
@@ -675,7 +730,8 @@ export default function TrainMap({ train, station }: { train?: string; station?:
         place(state);
         if (p.n === followedRef.current) {
           mark(state, true);
-          if (wantFly) focus(state);
+          if (wantDriverRef.current && !driverRef.current) setDriverView(true);
+          else if (wantFly) focus(state);
         }
       } else {
         if (p.ts <= t.p.ts) return;          // replayed / out-of-order event
@@ -799,23 +855,29 @@ export default function TrainMap({ train, station }: { train?: string; station?:
   }, []);
 
   // ----- the URL drives the map -----
+  wantDriverRef.current = urlDriver;
   useEffect(() => { ctl.current.select(train ?? null); }, [train]);
   useEffect(() => { ctl.current.station(station ?? null); }, [station]);
+  useEffect(() => { ctl.current.disruption(disruption ?? null); }, [disruption]);
+  useEffect(() => {
+    if (train && urlDriver !== driverRef.current) ctl.current.driver(urlDriver);
+  }, [train, urlDriver]);
   useEffect(() => {
     filterRef.current = { traffic, brand: brandKey, lateOnly };
     ctl.current.applyFilter();
   }, [traffic, brandKey, lateOnly]);
-  useEffect(() => { setCardSnap("half"); }, [train, station]);
+  useEffect(() => { setCardSnap("half"); }, [train, station, disruption]);
   act.current = {
     train: n => { if (n === train) ctl.current.recenter(); else go(`/tag/${encodeURIComponent(n)}`); },
     station: sig => { if (sig !== station) go(`/station/${encodeURIComponent(sig)}`); },
+    disruption: id => { if (id === disruption) ctl.current.focusDisruption(); else go(`/storning/${encodeURIComponent(id)}`); },
   };
   const pickTrain = (n: string) => { act.current.train(n); setQ(""); searchEl.current?.blur(); if (isPhone()) setListSnap("peek"); };
   const pickStation = (sig: string) => { act.current.station(sig); setQ(""); searchEl.current?.blur(); if (isPhone()) setListSnap("peek"); };
   const close = () => go("/");
 
   // ----- the panels tell the map how much of it they cover -----
-  const detail = train ?? station;
+  const detail = train ?? station ?? disruption;
   const { w, h } = useViewport();
   const phone = w <= 700;
   const sheet = Math.min(sheetHeights(detail ? 132 : 118, h)[detail ? cardSnap : listSnap], Math.round(h * 0.5));
@@ -939,11 +1001,18 @@ export default function TrainMap({ train, station }: { train?: string; station?:
 
   const hud = train ? rows.find(r => r.n === train) : undefined;
   const openStation = station ? stations.find(x => x.sig === station) : undefined;
-  const share = (title: string) => {
-    const url = location.origin + location.pathname;
-    if (phone && navigator.share) navigator.share({ title, url }).catch(() => {});
-    else if (navigator.clipboard) navigator.clipboard.writeText(url).then(() => setToast("Länken är kopierad"), () => setToast(url));
-    else setToast(url);
+  const openDisruption = disruption ? disruptionList.find(x => x.id === disruption) : undefined;
+  const trainPath = train ? `/tag/${encodeURIComponent(train)}${driver ? "?vy=forare" : ""}` : "";
+  const stationPath = station ? `/station/${encodeURIComponent(station)}${stationTab === "arrivals" ? "?tab=ankomster" : ""}` : "";
+  const disruptionPath = disruption ? `/storning/${encodeURIComponent(disruption)}` : "";
+  const share = async (title: string, path: string) => {
+    const url = location.origin + path;
+    if (phone && navigator.share) {
+      try { await navigator.share({ title, url }); return; }
+      catch (e) { if (e instanceof DOMException && e.name === "AbortError") return; }
+    }
+    const ok = await copyText(url);
+    setToast(ok ? "Länken är kopierad" : url);
   };
   const switchTheme = () => {
     const t = nextTheme();
@@ -967,7 +1036,9 @@ export default function TrainMap({ train, station }: { train?: string; station?:
   };
   const title = train
     ? `Tåg ${train}${hud && hud.to !== "–" ? ` mot ${hud.to}` : info[train]?.to ? ` mot ${info[train].to}` : ""} · Tuff`
-    : station ? `${openStation?.name ?? station} · Tuff` : "Tuff — Sveriges tåg live";
+    : station ? `${openStation?.name ?? station} · Tuff`
+    : disruption ? `${openDisruption ? `Störning: ${openDisruption.reason}` : `Störning ${disruption}`} · Tuff`
+    : "Tuff — Sveriges tåg live";
 
   const pulseCards = (
     <>
@@ -992,10 +1063,10 @@ export default function TrainMap({ train, station }: { train?: string; station?:
         <b className="mono">{pulse.heaviest?.weightT?.toLocaleString("sv-SE") ?? "–"}<i>ton</i></b>
         <span>{pulse.heaviest ? `Tåg ${pulse.heaviest.n} · ${pulse.heaviest.brand.name}` : " "}</span>
       </button>
-      {disruptions > 0 && (
+      {disruptionList.length > 0 && (
         <button className="alert" onClick={() => ctl.current.showDisruptions()}>
           <small>Störningar</small>
-          <b className="mono">{disruptions}</b>
+          <b className="mono">{disruptionList.length}</b>
           <span>visa på kartan</span>
         </button>
       )}
@@ -1156,10 +1227,11 @@ export default function TrainMap({ train, station }: { train?: string; station?:
             number={train} row={hud} info={info[train]}
             route={route?.number === train ? route : null} failed={routeFailed} left={left}
             centered={centered} driver={driver} boards={boards}
+            shareUrl={`${location.host}${trainPath}`}
             onCenter={() => ctl.current.recenter()}
-            onDriver={() => ctl.current.driver(!driver)}
+            onDriver={() => { const next = !driver; setParams({ vy: next ? "forare" : null }); ctl.current.driver(next); }}
             onFit={() => { ctl.current.fitRoute(); if (phone) setCardSnap("peek"); }}
-            onShare={() => share(`Tåg ${train}`)}
+            onShare={() => share(`Tåg ${train}`, trainPath)}
             onClose={close}
           />
         </Sheet>
@@ -1167,11 +1239,24 @@ export default function TrainMap({ train, station }: { train?: string; station?:
       {station && !train && (
         <Sheet className="detail glass" label={`Station ${openStation?.name ?? station}`} snap={cardSnap} onSnap={setCardSnap} peek={132}>
           <StationBoard
-            sig={station} name={openStation?.name} liveTrains={liveTrains}
+            sig={station} name={openStation?.name} tab={stationTab} liveTrains={liveTrains}
             away={me && openStation ? metres(me, [openStation.lat, openStation.lon]) : null}
             nearest={!!nearest && nearest.sig === station}
+            shareUrl={`${location.host}${stationPath}`}
+            onTab={t => setParams({ tab: t === "arrivals" ? "ankomster" : null })}
             onTrain={pickTrain}
-            onShare={() => share(openStation?.name ?? station)}
+            onShare={() => share(openStation?.name ?? station, stationPath)}
+            onClose={close}
+          />
+        </Sheet>
+      )}
+      {disruption && !train && !station && (
+        <Sheet className="detail glass" label={`Störning ${openDisruption?.reason ?? disruption}`} snap={cardSnap} onSnap={setCardSnap} peek={132}>
+          <DisruptionCard
+            id={disruption} disruption={openDisruption} loaded={disruptionsLoaded}
+            shareUrl={`${location.host}${disruptionPath}`}
+            onZoom={() => ctl.current.focusDisruption()}
+            onShare={() => share(openDisruption ? `Störning: ${openDisruption.reason}` : `Störning ${disruption}`, disruptionPath)}
             onClose={close}
           />
         </Sheet>
